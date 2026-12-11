@@ -1,0 +1,19 @@
+import sys
+from tigr_websocket import WsFrame, websocket_open_localhost, websocket_set_limits, websocket_send
+
+
+def main() -> int:
+    session = websocket_open_localhost("127.0.0.1", 1, "/", "dGhlIHNhbXBsZSBub25jZQ==")
+    if session.ready:
+        return 1
+    if not websocket_set_limits(session, 1024, 512):
+        return 2
+    if websocket_set_limits(session, 0, 512):
+        return 3
+    if websocket_send(session, WsFrame(True, 1, False, "hello")) != -1:
+        return 4
+    print("WebSocket native lifecycle checks passed")
+    return 0
+
+
+sys.exit(main())

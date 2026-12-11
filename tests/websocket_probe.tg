@@ -1,0 +1,36 @@
+import sys
+from tigr_websocket import WsFrame, parse_frame, serialize_frame, websocket_accept_key, websocket_client_handshake, websocket_validate_handshake_response
+
+
+def main() -> int:
+    source = WsFrame(True, 1, False, "hello")
+    wire: str = serialize_frame(source)
+    if len(wire) != 7 or ord(wire[0]) != 129 or ord(wire[1]) != 5:
+        return 1
+    key: str = "abcd"
+    masked: str = ""
+    for i in range(5):
+        masked = masked + chr(ord("hello"[i]) ^ ord(key[i % 4]))
+    decoded: WsFrame = parse_frame(chr(129) + chr(133) + key + masked)
+    if decoded.opcode != 1 or decoded.payload != "hello" or not decoded.fin:
+        return 2
+    if parse_frame(chr(9) + chr(126) + "\0\0" + key).opcode != -1:
+        return 3
+    close_frame = WsFrame(True, 8, False, "")
+    if len(serialize_frame(close_frame)) != 2:
+        return 4
+    if websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=":
+        return 5
+    request: str = websocket_client_handshake("/chat", "example.com", "dGhlIHNhbXBsZSBub25jZQ==")
+    if not request.startswith("GET /chat HTTP/1.1\r\n") or "Sec-WebSocket-Version: 13\r\n" not in request:
+        return 6
+    response: str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    if not websocket_validate_handshake_response(response, "dGhlIHNhbXBsZSBub25jZQ=="):
+        return 7
+    if websocket_validate_handshake_response("HTTP/1.1 200 OK\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ=="):
+        return 8
+    print("WebSocket frame checks passed")
+    return 0
+
+
+sys.exit(main())
