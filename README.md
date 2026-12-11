@@ -39,7 +39,7 @@ daomai run --path . tests/websocket_probe.tg
 daomai build tests/websocket_probe.tg --path . --release -o websocket-probe
 ```
 
-The codec probe runs without a network connection. DaoMai 0.2.2 and 0.2.3 reject the SHA-1 helper under `run --strict` with E0406. `tests/websocket_native_probe.tg` checks local connection failure and session limits in a native build. Licensed under [MIT](LICENSE).
+The codec probe runs without a network connection. DaoMai 0.2.2 and 0.2.3 reject the SHA-1 helper under `run --strict` with E0406. `tests/websocket_native_probe.tg` checks local connection failure and session limits in a native build. Build `tests/default_handshake.tg` as a native executable and pass it to `python tests/default_handshake_peer.py /path/to/executable localhost` to check an actual loopback upgrade using the default limit. Licensed under [MIT](LICENSE).
 
 ## API reference
 
@@ -54,7 +54,7 @@ Import each symbol with `from tigr_websocket import <name>`. Frame wire strings 
 | `websocket_client_handshake(path, host, sec_websocket_key)` | Format the HTTP upgrade request. An empty path becomes `/`. The caller supplies the key. |
 | `websocket_validate_handshake_response(raw, sec_websocket_key)` | Check for the expected switching status and upgrade header text. Use a complete response from a trusted peer. |
 | `WsSession()` | Create a closed handle with `ready=False` and default payload and handshake limits. |
-| `websocket_open_localhost(host, port, path, key, max_handshake=8192)` | Attempt a native TCP handshake with a loopback peer. Pass an explicit handshake limit between 128 and 4096 because the current default is outside the accepted range. Check `ready` before use. |
+| `websocket_open_localhost(host, port, path, key, max_handshake=4096)` | Attempt a native TCP handshake with a loopback peer. Use `127.0.0.1` or `localhost`. The handshake limit accepts 128 to 4096 bytes and defaults to 4096. A refused connection leaves the session closed. Check `ready` before use. |
 | `websocket_set_limits(session, max_payload, max_handshake)` | Update limits on a closed session. Return false for an active session or out-of-range limits. |
 | `websocket_send(session, frame)` | Send an unmasked serialized frame and return the native send count. Return `-1` if the session is closed or the frame is rejected. |
 | `websocket_receive(session, max_payload=1048576)` | Read once and pass the result to the masked frame parser. A closed session or detected decode error gives opcode `-1`. |

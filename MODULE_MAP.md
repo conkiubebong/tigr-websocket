@@ -28,7 +28,7 @@ The server-oriented codec reads one frame at a time. Experimental native loopbac
 - `tigr_websocket.tg` — `websocket_accept_key(sec_websocket_key: str)`
 - `tigr_websocket.tg` — `websocket_client_handshake(path: str, host: str, sec_websocket_key: str)`
 - `tigr_websocket.tg` — `websocket_close(session: WsSession)`
-- `tigr_websocket.tg` — `websocket_open_localhost(host: str, port: int, path: str, key: str, max_handshake: int = 8192)`
+- `tigr_websocket.tg` — `websocket_open_localhost(host: str, port: int, path: str, key: str, max_handshake: int = 4096)`
 - `tigr_websocket.tg` — `websocket_receive(session: WsSession, max_payload: int = 1048576)`
 - `tigr_websocket.tg` — `websocket_send(session: WsSession, frame: WsFrame)`
 - `tigr_websocket.tg` — `websocket_set_limits(session: WsSession, max_payload: int, max_handshake: int)`

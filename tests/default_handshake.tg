@@ -1,0 +1,19 @@
+import sys
+from tigr_websocket import websocket_close, websocket_open_localhost
+
+
+def main(port: int, host: str) -> int:
+    session = websocket_open_localhost(host, port, "/", "dGhlIHNhbXBsZSBub25jZQ==")
+    if not session.ready:
+        return 1
+    if session.max_handshake != 4096:
+        websocket_close(session)
+        return 2
+    websocket_close(session)
+    if session.ready:
+        return 3
+    print("WebSocket default handshake passed")
+    return 0
+
+
+sys.exit(main(int(sys.argv[len(sys.argv) - 2]), sys.argv[len(sys.argv) - 1]))

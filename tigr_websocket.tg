@@ -263,15 +263,19 @@ class WsSession:
         self.max_handshake = 4096
 
 
-def websocket_open_localhost(host: str, port: int, path: str, key: str, max_handshake: int = 8192) -> WsSession:
-    """Open and validate one localhost WebSocket session using native TCP."""
+def websocket_open_localhost(host: str, port: int, path: str, key: str, max_handshake: int = 4096) -> WsSession:
+    """Open one native loopback session with a handshake response budget of 128 to 4096 bytes."""
     session: WsSession = WsSession()
     if host != "127.0.0.1" and host != "localhost":
         return session
     if port < 1 or port > 65535 or max_handshake < 128 or max_handshake > 4096:
         return session
     session.max_handshake = max_handshake
-    sock: int = net.tcp_connect(host, port)
+    sock: int = -1
+    try:
+        sock = net.tcp_connect("127.0.0.1", port)
+    except RuntimeError:
+        return session
     if sock < 0:
         return session
     request: str = websocket_client_handshake(path, host, key)
