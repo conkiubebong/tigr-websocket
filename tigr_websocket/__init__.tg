@@ -1,0 +1,31 @@
+"""WebSocket (RFC 6455) for Tigr: a sans-IO frame codec and connection state machine.
+
+    from tigr_websocket import ws_server, ws_client, EV_TEXT
+
+Core: `WsConn` (via `ws_client` / `ws_server`), `encode_frame`, `decode_header`, handshake helpers.
+The v0.1 str-based names remain available at the bottom.
+"""
+
+from ._frame import (
+    FrameHeader, OP_CONTINUATION, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG,
+    HDR_INCOMPLETE, HDR_OK, HDR_ERROR,
+    decode_header, encode_header, encode_frame, mask_bytes, valid_close_code, is_control,
+)
+from ._utf8 import Utf8State, utf8_validate, utf8_encode, utf8_decode
+from ._conn import (
+    WsConn, WsEvent, ws_client, ws_server,
+    ROLE_CLIENT, ROLE_SERVER,
+    EV_TEXT, EV_BINARY, EV_CLOSE, EV_PING, EV_PONG, EV_ERROR,
+    CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_PROTOCOL, CLOSE_UNSUPPORTED, CLOSE_NO_STATUS,
+    CLOSE_INVALID_DATA, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_INTERNAL,
+)
+from ._sha1 import sha1, b64_encode, b64_decode
+from ._handshake import (
+    WS_GUID, accept_key, generate_key, header_get, header_tokens,
+    ServerHandshake, ClientHandshake, server_accept, client_request, client_check_response,
+)
+from ._legacy import (
+    WsFrame, WsSession, parse_frame, serialize_frame, websocket_accept_key,
+    websocket_client_handshake, websocket_validate_handshake_response,
+    websocket_open_localhost, websocket_set_limits, websocket_send, websocket_receive, websocket_close,
+)

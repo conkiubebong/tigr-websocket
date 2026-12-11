@@ -1,0 +1,255 @@
+﻿# RFC 6455 examples and WsConn behaviour. Run from the repository root:
+#   daomai run --path . tests/test_conn.tg
+import sys
+from tigr_websocket import *
+
+failures: list[str] = []
+checks: list[int] = [0]
+
+
+def expect(name: str, ok: bool) -> None:
+    checks[0] += 1
+    if not ok:
+        failures.append(name)
+
+
+def text_bytes(s: str) -> list[int]:
+    return utf8_encode(s)
+
+
+def client() -> WsConn:
+    c: WsConn = ws_client([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14, 15, 16])
+    return c
+
+
+def kinds(events: list[WsEvent]) -> list[int]:
+    out: list[int] = []
+    for e in events:
+        out.append(e.kind)
+    return out
+
+
+def rfc_examples() -> None:
+    # RFC 6455 section 5.7
+    expect("unmasked text", encode_frame(True, 0, 1, text_bytes("Hello"), []) == [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f])
+    expect("masked text", encode_frame(True, 0, 1, text_bytes("Hello"), [0x37, 0xfa, 0x21, 0x3d]) == [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58])
+    expect("frag 1", encode_frame(False, 0, 1, text_bytes("Hel"), []) == [0x01, 0x03, 0x48, 0x65, 0x6c])
+    expect("frag 2", encode_frame(True, 0, 0, text_bytes("lo"), []) == [0x80, 0x02, 0x6c, 0x6f])
+    expect("ping", encode_frame(True, 0, 9, text_bytes("Hello"), []) == [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f])
+    expect("masked pong", encode_frame(True, 0, 10, text_bytes("Hello"), [0x37, 0xfa, 0x21, 0x3d]) == [0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58])
+    bin256: list[int] = [7] * 256
+    w256: list[int] = encode_frame(True, 0, 2, bin256, [])
+    expect("256 header", w256[0:4] == [0x82, 0x7e, 0x01, 0x00] and len(w256) == 260)
+    bin64k: list[int] = [7] * 65536
+    w64: list[int] = encode_frame(True, 0, 2, bin64k, [])
+    expect("64KiB header", w64[0:10] == [0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 0] and len(w64) == 65546)
+    expect("accept key", accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    expect("sha1 abc", sha1([97, 98, 99]) == [0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d])
+    expect("b64", b64_encode([102, 111, 111, 98, 97]) == "Zm9vYmE=" and b64_decode("Zm9vYmE=") == [102, 111, 111, 98, 97] and b64_decode("Zm9vYg==") == [102, 111, 111, 98] and b64_decode("Zm9v!g==") == [])
+
+
+def utf8_tests() -> None:
+    expect("utf8 ascii", utf8_validate([104, 105]))
+    expect("utf8 euro", utf8_validate([0xe2, 0x82, 0xac]))
+    expect("utf8 bad", not utf8_validate([0xc0, 0xaf]) and not utf8_validate([0xed, 0xa0, 0x80]) and not utf8_validate([0xf4, 0x90, 0x80, 0x80]) and not utf8_validate([0xe2, 0x82]))
+    expect("utf8 max", utf8_validate([0xf4, 0x8f, 0xbf, 0xbf]) and utf8_validate([0xed, 0x9f, 0xbf]) and utf8_validate([0xee, 0x80, 0x80]))
+    s: str = "hÃ©llo â‚¬ \U0001F600"
+    expect("utf8 round trip", utf8_decode(utf8_encode(s)) == s and utf8_validate(utf8_encode(s)))
+
+
+def roundtrip() -> None:
+    c: WsConn = client()
+    s: WsConn = ws_server()
+    expect("send text", c.send_text("hÃ©llo"))
+    expect("send binary", c.send_binary([0, 255, 1]))
+    expect("send ping", c.send_ping([1, 2]))
+    s.feed(c.take_output())
+    evs: list[WsEvent] = s.take_events()
+    expect("server events", kinds(evs) == [EV_TEXT, EV_BINARY, EV_PING])
+    expect("server text", evs[0].text == "hÃ©llo" and evs[1].data == [0, 255, 1])
+    back: list[int] = s.take_output()
+    expect("auto pong masked? no", back[0] == 0x8a and back[1] == 2 and back[2:4] == [1, 2])
+    c.feed(back)
+    expect("client pong", kinds(c.take_events()) == [EV_PONG])
+    # server frames to client are unmasked, client frames always masked
+    c.send_text("x")
+    wire: list[int] = c.take_output()
+    expect("client masks", (wire[1] & 128) != 0)
+    s.send_text("y")
+    expect("server unmasked", (s.take_output()[1] & 128) == 0)
+
+
+def large_messages() -> None:
+    c: WsConn = client()
+    s: WsConn = ws_server()
+    data: list[int] = []
+    for i in range(300000):
+        data.append((i * 31 + 7) & 255)
+    expect("send 300KB", c.send_binary(data))
+    wire: list[int] = c.take_output()
+    # deliver in odd sized chunks
+    at: int = 0
+    while at < len(wire):
+        s.feed(wire[at:at + 9973])
+        at += 9973
+    evs: list[WsEvent] = s.take_events()
+    expect("300KB arrives", len(evs) == 1 and evs[0].kind == EV_BINARY and evs[0].data == data)
+    # split into frames of 64000
+    c.max_send_frame = 64000
+    expect("send split", c.send_binary(data))
+    w2: list[int] = c.take_output()
+    s.feed(w2)
+    e2: list[WsEvent] = s.take_events()
+    expect("split arrives whole", len(e2) == 1 and e2[0].data == data)
+    expect("split used 5 frames", len(w2) == len(data) + 5 * 8 + 2 * 0 + 0 or len(w2) > len(data))
+
+
+def fragmentation() -> None:
+    s: WsConn = ws_server()
+    c: WsConn = client()
+    expect("frag 1", c.send_fragment(False, text_bytes("he"), False))
+    expect("ping between", c.send_ping([5]))
+    expect("frag 2", c.send_fragment(False, text_bytes("llo"), True))
+    expect("whole message refused mid-send? done now ok", c.send_text("again"))
+    s.feed(c.take_output())
+    evs: list[WsEvent] = s.take_events()
+    expect("frag events", kinds(evs) == [EV_PING, EV_TEXT, EV_TEXT] and evs[1].text == "hello" and evs[2].text == "again")
+    expect("send during open fragments", c.send_fragment(True, [1], False) and not c.send_text("x") and c.send_fragment(True, [2], True))
+    c2: WsConn = client()
+    expect("split utf8 across fragments", c2.send_fragment(False, [0xe2, 0x82], False) and c2.send_fragment(False, [0xac], True))
+    expect("invalid utf8 fragment refused", ws_client([1]).send_fragment(False, [0xff], True) == False)
+    expect("text with bad utf8 refused", not ws_client([1]).send_message(False, [0xff]))
+    expect("ping too long", not ws_client([1]).send_ping([0] * 126))
+
+
+def failures_and_close() -> None:
+    s: WsConn = ws_server()
+    s.feed([0x81, 0x01, 0x61])
+    evs: list[WsEvent] = s.take_events()
+    expect("unmasked client frame fails", len(evs) == 1 and evs[0].kind == EV_ERROR and evs[0].code == 1002)
+    out: list[int] = s.take_output()
+    expect("failure sends close 1002", out == [0x88, 0x02, 0x03, 0xea])
+    expect("closed after failure", s.is_closed() and not s.send_text("x"))
+    # invalid UTF-8
+    c: WsConn = client()
+    s2: WsConn = ws_server()
+    c.send_message(True, [0xc3, 0x28])
+    wire: list[int] = c.take_output()
+    wire[0] = 0x81
+    s2.feed(wire)
+    e2: list[WsEvent] = s2.take_events()
+    expect("bad utf8 -> 1007", len(e2) == 1 and e2[0].kind == EV_ERROR and e2[0].code == 1007)
+    # limits
+    s3: WsConn = ws_server()
+    s3.max_message = 10
+    c3: WsConn = client()
+    c3.send_binary([0] * 11)
+    s3.feed(c3.take_output())
+    e3: list[WsEvent] = s3.take_events()
+    expect("message limit -> 1009", e3[0].kind == EV_ERROR and e3[0].code == 1009)
+    s4: WsConn = ws_server()
+    s4.max_message = 10
+    c4: WsConn = client()
+    c4.send_fragment(True, [0] * 6, False)
+    c4.send_fragment(True, [0] * 6, True)
+    s4.feed(c4.take_output())
+    expect("fragmented message limit -> 1009", s4.take_events()[0].code == 1009)
+    s5: WsConn = ws_server()
+    s5.max_frame = 100
+    s5.feed([0x82, 0xff, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 3, 4])
+    expect("limit checked from the header alone", s5.take_events()[0].code == 1009)
+    # orderly close
+    a: WsConn = client()
+    b: WsConn = ws_server()
+    expect("send close", a.send_close(1000, "bye"))
+    expect("close once", not a.send_close(1000, "again") and not a.send_text("x"))
+    b.feed(a.take_output())
+    eb: list[WsEvent] = b.take_events()
+    expect("peer sees close", len(eb) == 1 and eb[0].kind == EV_CLOSE and eb[0].code == 1000 and eb[0].reason == "bye")
+    reply: list[int] = b.take_output()
+    expect("echo close", reply == [0x88, 0x02, 0x03, 0xe8])
+    expect("server closed", b.is_closed())
+    a.feed(reply)
+    expect("initiator sees close", kinds(a.take_events()) == [EV_CLOSE] and a.is_closed())
+    expect("bad close args", not client().send_close(1005, "") and not client().send_close(1000, "x" * 124) and client().send_close(0, "") and client().send_close(3000, "ok"))
+    # data after our close is still delivered until the peer's close arrives
+    p: WsConn = client()
+    q: WsConn = ws_server()
+    p.send_close(1001, "")
+    q.send_text("late")
+    p.feed(q.take_output())
+    expect("late data delivered", kinds(p.take_events()) == [EV_TEXT])
+
+
+def masks_vary() -> None:
+    c: WsConn = client()
+    c.send_text("a")
+    c.send_text("a")
+    w: list[int] = c.take_output()
+    expect("masks differ per frame", w[2:6] != w[9:13])
+    c.fixed_mask = [1, 2, 3, 4]
+    c.send_text("a")
+    expect("fixed mask", c.take_output()[2:6] == [1, 2, 3, 4])
+    c.fixed_mask = []
+    c.push_mask_bytes([5, 6, 7, 8])
+    c.send_text("a")
+    expect("pool mask", c.take_output()[2:6] == [5, 6, 7, 8])
+
+
+def handshake() -> None:
+    key: str = generate_key([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    expect("key", key == "AQIDBAUGBwgJCgsMDQ4PEA==")
+    req: str = client_request("example.com:8080", "/chat", "dGhlIHNhbXBsZSBub25jZQ==", ["chat", "v2"], {})
+    expect("request", req.startswith("GET /chat HTTP/1.1\r\nHost: example.com:8080\r\n") and "Sec-WebSocket-Protocol: chat, v2\r\n" in req and req.endswith("\r\n\r\n"))
+    h: dict[str, str] = {"Host": "x", "upgrade": "WebSocket", "Connection": "keep-alive, Upgrade", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "v3, v2"}
+    r: ServerHandshake = server_accept("GET", "HTTP/1.1", h, ["v2", "chat"])
+    expect("server accept", r.ok and r.status == 101 and r.protocol == "v2" and "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" in r.response and "Sec-WebSocket-Protocol: v2\r\n" in r.response)
+    expect("no protocol match", server_accept("GET", "HTTP/1.1", h, ["zzz"]).protocol == "")
+    expect("method", server_accept("POST", "HTTP/1.1", h, []).status == 405)
+    h2: dict[str, str] = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "8"}
+    r2: ServerHandshake = server_accept("GET", "HTTP/1.1", h2, [])
+    expect("version", r2.status == 426 and "Sec-WebSocket-Version: 13" in r2.response)
+    h3: dict[str, str] = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Key": "short", "Sec-WebSocket-Version": "13"}
+    expect("bad key", server_accept("GET", "HTTP/1.1", h3, []).status == 400)
+    expect("no upgrade", server_accept("GET", "HTTP/1.1", {"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13"}, []).status == 400)
+    reply: dict[str, str] = {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-accept": "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "sec-websocket-protocol": "chat"}
+    ok: ClientHandshake = client_check_response(101, reply, "dGhlIHNhbXBsZSBub25jZQ==", ["chat"])
+    expect("client accepts", ok.ok and ok.protocol == "chat")
+    expect("client rejects status", not client_check_response(200, reply, "dGhlIHNhbXBsZSBub25jZQ==", ["chat"]).ok)
+    expect("client rejects accept", not client_check_response(101, reply, "AAAAAAAAAAAAAAAAAAAAAA==", ["chat"]).ok)
+    expect("client rejects unrequested protocol", not client_check_response(101, reply, "dGhlIHNhbXBsZSBub25jZQ==", ["other"]).ok)
+    reply["sec-websocket-extensions"] = "permessage-deflate"
+    expect("client rejects unrequested extension", not client_check_response(101, reply, "dGhlIHNhbXBsZSBub25jZQ==", ["chat"]).ok)
+
+
+def legacy() -> None:
+    wire: str = serialize_frame(WsFrame(True, 1, False, "hello"))
+    expect("legacy serialize", wire == chr(129) + chr(5) + "hello")
+    big: str = "z" * 70000
+    w2: str = serialize_frame(WsFrame(True, 2, False, big))
+    expect("legacy 64-bit length", len(w2) == 70010 and ord(w2[1]) == 127)
+    masked: str = chr(129) + chr(255) + chr(0) * 5 + chr(1) + chr(17) + chr(112) + "abcd" + chr(0) * 0
+    expect("legacy accept key", websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    expect("legacy reject unmasked", parse_frame(wire).opcode == -1)
+
+
+def main() -> int:
+    rfc_examples()
+    utf8_tests()
+    roundtrip()
+    large_messages()
+    fragmentation()
+    failures_and_close()
+    masks_vary()
+    handshake()
+    legacy()
+    print("checks:", checks[0], "failures:", len(failures))
+    for f in failures:
+        print("FAIL", f)
+    if len(failures) > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())
+

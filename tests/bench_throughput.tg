@@ -1,0 +1,40 @@
+﻿# Throughput of the codec. Build native and run:
+#   daomai build --release --path . tests/bench_throughput.tg -o bench_throughput.exe
+import sys
+import time
+from tigr_websocket import *
+
+
+def main() -> int:
+    data: list[int] = []
+    for i in range(1000000):
+        data.append((i * 31 + 7) & 255)
+    key: list[int] = [1, 2, 3, 4]
+    t0: float = time.time()
+    rounds: int = 5
+    for r in range(rounds):
+        masked: list[int] = mask_bytes(data, 0, len(data), key)
+    t1: float = time.time()
+    print("mask_bytes MB/s:", rounds * 1.0 / (t1 - t0))
+    c: WsConn = ws_client([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    s: WsConn = ws_server()
+    c.max_send_frame = 65536
+    t2: float = time.time()
+    for r in range(rounds):
+        c.send_binary(data)
+        s.feed(c.take_output())
+        evs: list[WsEvent] = s.take_events()
+        if len(evs) != 1 or len(evs[0].data) != len(data):
+            return 1
+    t3: float = time.time()
+    print("client send + server receive, 1 MB messages, MB/s:", rounds * 1.0 / (t3 - t2))
+    text: str = "hello world, h\u00e9llo \u20ac " * 40000
+    t4: float = time.time()
+    for r in range(rounds):
+        utf8_validate(utf8_encode(text))
+    t5: float = time.time()
+    print("utf8 encode+validate, MB/s:", rounds * len(utf8_encode(text)) / 1000000.0 / (t5 - t4))
+    return 0
+
+
+sys.exit(main())

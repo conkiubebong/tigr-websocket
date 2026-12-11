@@ -1,1 +1,0 @@
-{"task":"ONO-0552","component":"websocket","change":"Default the native loopback handshake budget to 4096 bytes, normalize localhost for native TCP, and return the closed session on connection failure."}

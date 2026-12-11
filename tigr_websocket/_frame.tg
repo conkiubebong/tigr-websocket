@@ -1,0 +1,191 @@
+﻿"""RFC 6455 section 5 frame codec over list[int] bytes. Sans-IO, no payload size cap
+other than what the caller passes (lengths up to 2^63-1 are representable)."""
+
+OP_CONTINUATION: int = 0
+OP_TEXT: int = 1
+OP_BINARY: int = 2
+OP_CLOSE: int = 8
+OP_PING: int = 9
+OP_PONG: int = 10
+
+HDR_INCOMPLETE: int = 0
+HDR_OK: int = 1
+HDR_ERROR: int = 2
+
+
+class FrameHeader:
+    """A decoded frame header. `status` is HDR_OK, HDR_INCOMPLETE or HDR_ERROR."""
+
+    status: int
+    error: str
+    fin: bool
+    rsv: int
+    opcode: int
+    masked: bool
+    length: int
+    mask: list[int]
+    header_len: int
+
+    def __init__(self) -> None:
+        self.status = HDR_INCOMPLETE
+        self.error = ""
+        self.fin = False
+        self.rsv = 0
+        self.opcode = 0
+        self.masked = False
+        self.length = 0
+        self.mask = []
+        self.header_len = 0
+
+
+def is_control(opcode: int) -> bool:
+    return opcode >= 8
+
+
+def _fail(h: FrameHeader, why: str) -> FrameHeader:
+    h.status = HDR_ERROR
+    h.error = why
+    return h
+
+
+def decode_header(buf: list[int], pos: int, end: int) -> FrameHeader:
+    """Parse the header at buf[pos:end].
+
+    Checks: reserved opcodes, fragmented or oversized control frames, a 64-bit length
+    with the top bit set. Reserved bits are reported in `rsv` for the caller to judge
+    (extensions may own them).
+    """
+    h: FrameHeader = FrameHeader()
+    if end - pos < 2:
+        return h
+    b0: int = buf[pos]
+    b1: int = buf[pos + 1]
+    h.fin = (b0 & 128) != 0
+    h.rsv = (b0 >> 4) & 7
+    h.opcode = b0 & 15
+    h.masked = (b1 & 128) != 0
+    n: int = b1 & 127
+    if (h.opcode >= 3 and h.opcode <= 7) or h.opcode >= 11:
+        return _fail(h, "reserved opcode")
+    at: int = pos + 2
+    if n == 126:
+        if end - at < 2:
+            return h
+        n = (buf[at] << 8) | buf[at + 1]
+        at += 2
+    elif n == 127:
+        if end - at < 8:
+            return h
+        if (buf[at] & 128) != 0:
+            return _fail(h, "payload length has the top bit set")
+        n = 0
+        j: int = 0
+        while j < 8:
+            n = (n << 8) | buf[at + j]
+            j += 1
+        at += 8
+    if h.opcode >= 8:
+        if not h.fin:
+            return _fail(h, "fragmented control frame")
+        if n > 125:
+            return _fail(h, "control frame payload longer than 125 bytes")
+    if h.masked:
+        if end - at < 4:
+            return h
+        h.mask = [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+        at += 4
+    h.length = n
+    h.header_len = at - pos
+    h.status = HDR_OK
+    return h
+
+
+def _mask_into(out: list[int], at: int, data: list[int], start: int, end: int, key: list[int]) -> None:
+    k0: int = key[0]
+    k1: int = key[1]
+    k2: int = key[2]
+    k3: int = key[3]
+    i: int = start
+    o: int = at
+    stop: int = end - 3
+    while i < stop:
+        out[o] = data[i] ^ k0
+        out[o + 1] = data[i + 1] ^ k1
+        out[o + 2] = data[i + 2] ^ k2
+        out[o + 3] = data[i + 3] ^ k3
+        i += 4
+        o += 4
+    if i < end:
+        out[o] = data[i] ^ k0
+        i += 1
+        o += 1
+    if i < end:
+        out[o] = data[i] ^ k1
+        i += 1
+        o += 1
+    if i < end:
+        out[o] = data[i] ^ k2
+
+
+def mask_bytes(data: list[int], start: int, end: int, key: list[int]) -> list[int]:
+    """Return data[start:end] XORed with the 4-byte key (the same call masks and unmasks)."""
+    out: list[int] = [0] * (end - start)
+    _mask_into(out, 0, data, start, end, key)
+    return out
+
+def encode_header(fin: bool, rsv: int, opcode: int, length: int, mask: list[int]) -> list[int]:
+    """Header bytes for a frame of `length` payload bytes; empty `mask` means unmasked."""
+    out: list[int] = []
+    b0: int = (opcode & 15) | ((rsv & 7) << 4)
+    if fin:
+        b0 = b0 | 128
+    mbit: int = 0
+    if len(mask) == 4:
+        mbit = 128
+    out.append(b0)
+    if length < 126:
+        out.append(mbit | length)
+    elif length < 65536:
+        out.append(mbit | 126)
+        out.append(length >> 8)
+        out.append(length & 255)
+    else:
+        out.append(mbit | 127)
+        shift: int = 56
+        while shift >= 0:
+            out.append((length >> shift) & 255)
+            shift -= 8
+    if mbit != 0:
+        out.append(mask[0])
+        out.append(mask[1])
+        out.append(mask[2])
+        out.append(mask[3])
+    return out
+
+
+def encode_frame(fin: bool, rsv: int, opcode: int, payload: list[int], mask: list[int]) -> list[int]:
+    """Serialize one frame. Pass a 4-byte `mask` for client frames and [] for server frames."""
+    n: int = len(payload)
+    hdr: list[int] = encode_header(fin, rsv, opcode, n, mask)
+    if len(mask) != 4:
+        return hdr + payload
+    h: int = len(hdr)
+    out: list[int] = [0] * (h + n)
+    i: int = 0
+    while i < h:
+        out[i] = hdr[i]
+        i += 1
+    _mask_into(out, h, payload, 0, n, mask)
+    return out
+
+def valid_close_code(code: int) -> bool:
+    """RFC 6455 section 7.4: codes a peer may put on the wire."""
+    if code >= 3000 and code <= 4999:
+        return True
+    if code >= 1000 and code <= 1003:
+        return True
+    if code >= 1007 and code <= 1013:
+        return True
+    return False
+
+

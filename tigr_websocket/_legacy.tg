@@ -1,0 +1,197 @@
+"""The v0.1.x API, kept working. Frames are str values with one character per byte.
+
+New code should use `WsConn` (sans-IO, list[int] bytes, any payload size, fragmentation,
+client masking). Since v0.2.0 these helpers also accept payloads above 65535 bytes.
+"""
+
+import net
+from ._frame import encode_header
+from ._handshake import accept_key
+
+
+class WsFrame:
+    """One decoded WebSocket frame; payload is a byte-preserving string."""
+
+    fin: bool
+    opcode: int
+    masked: bool
+    payload: str
+
+    def __init__(self, fin: bool, opcode: int, masked: bool, payload: str) -> None:
+        self.fin = fin
+        self.opcode = opcode
+        self.masked = masked
+        self.payload = payload
+
+
+def _invalid() -> WsFrame:
+    return WsFrame(False, -1, False, "")
+
+
+def _byte(value: int) -> str:
+    return chr(value & 255)
+
+
+def parse_frame(raw: str, max_payload: int = 1048576) -> WsFrame:
+    """Decode one complete masked client frame; opcode -1 marks invalid or incomplete input."""
+    if len(raw) < 2 or max_payload < 0:
+        return _invalid()
+    first: int = ord(raw[0])
+    second: int = ord(raw[1])
+    fin: bool = (first & 128) != 0
+    opcode: int = first & 15
+    masked: bool = (second & 128) != 0
+    length: int = second & 127
+    if (first & 112) != 0 or opcode > 10 or opcode == 3 or (opcode >= 4 and opcode <= 7):
+        return _invalid()
+    if opcode >= 8 and (not fin or length > 125):
+        return _invalid()
+    if not masked:
+        return _invalid()
+    at: int = 2
+    if length == 126:
+        if len(raw) < at + 2:
+            return _invalid()
+        length = ord(raw[at]) * 256 + ord(raw[at + 1])
+        at += 2
+    elif length == 127:
+        if len(raw) < at + 8 or ord(raw[at]) >= 128:
+            return _invalid()
+        length = 0
+        for j in range(8):
+            length = length * 256 + ord(raw[at + j])
+        at += 8
+    if length > max_payload or len(raw) < at + 4 + length:
+        return _invalid()
+    k0: int = ord(raw[at])
+    k1: int = ord(raw[at + 1])
+    k2: int = ord(raw[at + 2])
+    k3: int = ord(raw[at + 3])
+    at += 4
+    keys: list[int] = [k0, k1, k2, k3]
+    out: list[str] = []
+    for i in range(length):
+        out.append(chr(ord(raw[at + i]) ^ keys[i % 4]))
+    return WsFrame(fin, opcode, masked, "".join(out))
+
+
+def serialize_frame(frame: WsFrame, max_payload: int = 1048576) -> str:
+    """Encode one unmasked server frame; "" marks an invalid field or size."""
+    if frame.opcode < 0 or frame.opcode > 10 or frame.opcode == 3 or (frame.opcode >= 4 and frame.opcode <= 7):
+        return ""
+    if frame.opcode >= 8 and (not frame.fin or len(frame.payload) > 125):
+        return ""
+    if len(frame.payload) > max_payload:
+        return ""
+    head: list[int] = encode_header(frame.fin, 0, frame.opcode, len(frame.payload), [])
+    out: list[str] = []
+    for b in head:
+        out.append(chr(b))
+    return "".join(out) + frame.payload
+
+
+def websocket_accept_key(sec_websocket_key: str) -> str:
+    """Return the RFC 6455 ``Sec-WebSocket-Accept`` value for a client key."""
+    return accept_key(sec_websocket_key)
+
+
+def websocket_client_handshake(path: str, host: str, sec_websocket_key: str) -> str:
+    """Build a minimal RFC 6455 client handshake request."""
+    if path == "":
+        path = "/"
+    return "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + sec_websocket_key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+
+def websocket_validate_handshake_response(raw: str, sec_websocket_key: str) -> bool:
+    """Validate the required RFC 6455 HTTP/1.1 switching-protocol response."""
+    text: str = raw.lower()
+    if not text.startswith("http/1.1 101 "):
+        return False
+    if "\r\nupgrade: websocket" not in text:
+        return False
+    if "\r\nconnection: upgrade" not in text:
+        return False
+    expected: str = "\r\nsec-websocket-accept: " + accept_key(sec_websocket_key).lower()
+    return expected in text
+
+
+class WsSession:
+    """A connected WebSocket session owned by the caller (experimental loopback helper)."""
+
+    socket: int
+    ready: bool
+    max_payload: int
+    max_handshake: int
+
+    def __init__(self) -> None:
+        self.socket = -1
+        self.ready = False
+        self.max_payload = 65535
+        self.max_handshake = 4096
+
+
+def websocket_open_localhost(host: str, port: int, path: str, key: str, max_handshake: int = 4096) -> WsSession:
+    """Open one native loopback session with a handshake response budget of 128 to 4096 bytes."""
+    session: WsSession = WsSession()
+    if host != "127.0.0.1" and host != "localhost":
+        return session
+    if port < 1 or port > 65535 or max_handshake < 128 or max_handshake > 4096:
+        return session
+    session.max_handshake = max_handshake
+    sock: int = -1
+    try:
+        sock = net.tcp_connect("127.0.0.1", port)
+    except RuntimeError:
+        return session
+    if sock < 0:
+        return session
+    request: str = websocket_client_handshake(path, host, key)
+    if net.send(sock, request) != len(request):
+        net.close(sock)
+        return session
+    response: str = net.recv(sock, max_handshake)
+    if not websocket_validate_handshake_response(response, key):
+        net.close(sock)
+        return session
+    session.socket = sock
+    session.ready = True
+    return session
+
+
+def websocket_set_limits(session: WsSession, max_payload: int, max_handshake: int) -> bool:
+    """Set bounded receive/send limits before a session is opened."""
+    if session.ready or max_payload < 1 or max_payload > 65535 or max_handshake < 128 or max_handshake > 4096:
+        return False
+    session.max_payload = max_payload
+    session.max_handshake = max_handshake
+    return True
+
+
+def websocket_send(session: WsSession, frame: WsFrame) -> int:
+    """Serialize and send one frame; reject payloads beyond the session budget."""
+    if not session.ready:
+        return -1
+    if len(frame.payload) > session.max_payload:
+        return -1
+    wire: str = serialize_frame(frame)
+    if wire == "":
+        return -1
+    return net.send(session.socket, wire)
+
+
+def websocket_receive(session: WsSession, max_payload: int = 1048576) -> WsFrame:
+    """Receive and decode one bounded frame; invalid or closed sessions return opcode -1."""
+    if not session.ready:
+        return _invalid()
+    limit: int = max_payload
+    if limit > session.max_payload:
+        limit = session.max_payload
+    return parse_frame(net.recv(session.socket, limit + 14), limit)
+
+
+def websocket_close(session: WsSession) -> None:
+    """Close a session exactly once and clear its handle."""
+    if session.socket >= 0:
+        net.close(session.socket)
+        session.socket = -1
+    session.ready = False

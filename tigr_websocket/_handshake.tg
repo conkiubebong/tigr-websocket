@@ -1,0 +1,178 @@
+"""Opening handshake (RFC 6455 section 4) without an HTTP parser.
+
+The HTTP request or response is parsed elsewhere (tigr-http); these helpers take the
+already-parsed fields (`dict[str, str]` of headers, as tigr-http produces) and return
+decisions plus the text to send back.
+"""
+
+from ._sha1 import sha1, b64_encode, b64_decode
+
+WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def accept_key(sec_websocket_key: str) -> str:
+    """The Sec-WebSocket-Accept value for a client key (RFC 6455 section 1.3)."""
+    data: list[int] = []
+    for ch in sec_websocket_key + WS_GUID:
+        data.append(ord(ch) & 255)
+    return b64_encode(sha1(data))
+
+
+def generate_key(random16: list[int]) -> str:
+    """Sec-WebSocket-Key from 16 caller-supplied random bytes; returns "" if the length is wrong."""
+    if len(random16) != 16:
+        return ""
+    return b64_encode(random16)
+
+
+def header_get(headers: dict[str, str], name: str) -> str:
+    """Case-insensitive header lookup; "" when absent."""
+    want: str = name.lower()
+    for k in headers:
+        if k.lower() == want:
+            return headers[k]
+    return ""
+
+
+def header_has(headers: dict[str, str], name: str) -> bool:
+    want: str = name.lower()
+    for k in headers:
+        if k.lower() == want:
+            return True
+    return False
+
+
+def header_tokens(value: str) -> list[str]:
+    """Split a comma separated header value into trimmed lowercase tokens (parameters kept)."""
+    out: list[str] = []
+    for part in value.split(","):
+        t: str = part.strip().lower()
+        if t != "":
+            out.append(t)
+    return out
+
+
+class ServerHandshake:
+    """Result of checking a client's upgrade request."""
+
+    ok: bool
+    status: int
+    error: str
+    key: str
+    protocol: str
+    response: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.status = 400
+        self.error = ""
+        self.key = ""
+        self.protocol = ""
+        self.response = ""
+
+
+def _reject(r: ServerHandshake, status: int, why: str) -> ServerHandshake:
+    r.status = status
+    r.error = why
+    reason: str = "Bad Request"
+    extra: str = ""
+    if status == 426:
+        reason = "Upgrade Required"
+        extra = "Sec-WebSocket-Version: 13\r\n"
+    elif status == 405:
+        reason = "Method Not Allowed"
+        extra = "Allow: GET\r\n"
+    r.response = "HTTP/1.1 " + str(status) + " " + reason + "\r\n" + extra + "Content-Length: " + str(len(why)) + "\r\nConnection: close\r\n\r\n" + why
+    return r
+
+
+def server_accept(method: str, version: str, headers: dict[str, str], supported_protocols: list[str]) -> ServerHandshake:
+    """Validate a client upgrade request and build the 101 response (or a 4xx rejection).
+
+    `version` is the HTTP version text such as "HTTP/1.1". The first protocol the client offered
+    that is also in `supported_protocols` is selected. Origin checks and extensions (none are
+    negotiated) are the caller's policy.
+    """
+    r: ServerHandshake = ServerHandshake()
+    if method != "GET":
+        return _reject(r, 405, "WebSocket upgrade requires GET")
+    if version != "HTTP/1.1":
+        return _reject(r, 400, "WebSocket upgrade requires HTTP/1.1 or later")
+    if "websocket" not in header_tokens(header_get(headers, "upgrade")):
+        return _reject(r, 400, "missing Upgrade: websocket")
+    if "upgrade" not in header_tokens(header_get(headers, "connection")):
+        return _reject(r, 400, "missing Connection: Upgrade")
+    if header_get(headers, "sec-websocket-version").strip() != "13":
+        return _reject(r, 426, "unsupported WebSocket version")
+    key: str = header_get(headers, "sec-websocket-key").strip()
+    if len(b64_decode(key)) != 16:
+        return _reject(r, 400, "Sec-WebSocket-Key must be 16 bytes in Base64")
+    r.key = key
+    offered: list[str] = []
+    for part in header_get(headers, "sec-websocket-protocol").split(","):
+        if part.strip() != "":
+            offered.append(part.strip())
+    for p in offered:
+        if p in supported_protocols:
+            r.protocol = p
+            break
+    text: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept_key(key) + "\r\n"
+    if r.protocol != "":
+        text = text + "Sec-WebSocket-Protocol: " + r.protocol + "\r\n"
+    r.response = text + "\r\n"
+    r.ok = True
+    r.status = 101
+    return r
+
+
+def client_request(host: str, path: str, key: str, protocols: list[str], extra_headers: dict[str, str]) -> str:
+    """Build the client's upgrade request. `host` includes the port when it is not the default."""
+    if path == "":
+        path = "/"
+    text: str = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
+    if len(protocols) > 0:
+        text = text + "Sec-WebSocket-Protocol: " + ", ".join(protocols) + "\r\n"
+    for k in extra_headers:
+        text = text + k + ": " + extra_headers[k] + "\r\n"
+    return text + "\r\n"
+
+
+class ClientHandshake:
+    """Result of checking the server's reply."""
+
+    ok: bool
+    error: str
+    protocol: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.error = ""
+        self.protocol = ""
+
+
+def client_check_response(status: int, headers: dict[str, str], key: str, requested_protocols: list[str]) -> ClientHandshake:
+    """Validate the server's reply to `client_request` (RFC 6455 section 4.2.2)."""
+    r: ClientHandshake = ClientHandshake()
+    if status != 101:
+        r.error = "expected status 101"
+        return r
+    if "websocket" not in header_tokens(header_get(headers, "upgrade")):
+        r.error = "missing Upgrade: websocket"
+        return r
+    if "upgrade" not in header_tokens(header_get(headers, "connection")):
+        r.error = "missing Connection: Upgrade"
+        return r
+    if header_get(headers, "sec-websocket-accept").strip() != accept_key(key):
+        r.error = "Sec-WebSocket-Accept does not match the key"
+        return r
+    if header_get(headers, "sec-websocket-extensions").strip() != "":
+        r.error = "server selected an extension that was not requested"
+        return r
+    proto: str = header_get(headers, "sec-websocket-protocol").strip()
+    if proto != "":
+        if proto not in requested_protocols:
+            r.error = "server selected a subprotocol that was not requested"
+            return r
+        r.protocol = proto
+    r.ok = True
+    return r

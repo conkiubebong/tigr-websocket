@@ -1,0 +1,128 @@
+"""Incremental UTF-8 validation (RFC 3629) and str/bytes conversion over list[int]."""
+
+
+class Utf8State:
+    """Streaming validator; `feed` may be called on successive slices of one text."""
+
+    need: int
+    lo: int
+    hi: int
+
+    def __init__(self) -> None:
+        self.need = 0
+        self.lo = 128
+        self.hi = 191
+
+    def complete(self) -> bool:
+        """True when no multi-byte sequence is left open."""
+        return self.need == 0
+
+    def feed(self, data: list[int], start: int, end: int) -> bool:
+        """Validate data[start:end]; False on the first invalid byte."""
+        need: int = self.need
+        lo: int = self.lo
+        hi: int = self.hi
+        i: int = start
+        while i < end:
+            b: int = data[i]
+            i += 1
+            if need == 0:
+                if b < 128:
+                    continue
+                if b >= 194 and b <= 223:
+                    need = 1
+                    lo = 128
+                    hi = 191
+                elif b == 224:
+                    need = 2
+                    lo = 160
+                    hi = 191
+                elif b == 237:
+                    need = 2
+                    lo = 128
+                    hi = 159
+                elif b >= 225 and b <= 239:
+                    need = 2
+                    lo = 128
+                    hi = 191
+                elif b == 240:
+                    need = 3
+                    lo = 144
+                    hi = 191
+                elif b == 244:
+                    need = 3
+                    lo = 128
+                    hi = 143
+                elif b >= 241 and b <= 243:
+                    need = 3
+                    lo = 128
+                    hi = 191
+                else:
+                    return False
+            else:
+                if b < lo or b > hi:
+                    return False
+                need -= 1
+                lo = 128
+                hi = 191
+        self.need = need
+        self.lo = lo
+        self.hi = hi
+        return True
+
+
+def utf8_validate(data: list[int]) -> bool:
+    """True when `data` is one complete, well-formed UTF-8 text."""
+    st: Utf8State = Utf8State()
+    if not st.feed(data, 0, len(data)):
+        return False
+    return st.complete()
+
+
+def utf8_encode(text: str) -> list[int]:
+    """Encode a str as UTF-8 bytes (lone surrogates are encoded as U+FFFD)."""
+    out: list[int] = []
+    for ch in text:
+        c: int = ord(ch)
+        if c >= 55296 and c <= 57343:
+            c = 65533
+        if c < 128:
+            out.append(c)
+        elif c < 2048:
+            out.append(192 | (c >> 6))
+            out.append(128 | (c & 63))
+        elif c < 65536:
+            out.append(224 | (c >> 12))
+            out.append(128 | ((c >> 6) & 63))
+            out.append(128 | (c & 63))
+        else:
+            out.append(240 | (c >> 18))
+            out.append(128 | ((c >> 12) & 63))
+            out.append(128 | ((c >> 6) & 63))
+            out.append(128 | (c & 63))
+    return out
+
+
+def utf8_decode(data: list[int]) -> str:
+    """Decode well-formed UTF-8 bytes to a str; call `utf8_validate` first on untrusted input."""
+    parts: list[str] = []
+    i: int = 0
+    n: int = len(data)
+    while i < n:
+        b: int = data[i]
+        if b < 128:
+            parts.append(chr(b))
+            i += 1
+        elif b < 224 and i + 1 < n:
+            parts.append(chr(((b & 31) << 6) | (data[i + 1] & 63)))
+            i += 2
+        elif b < 240 and i + 2 < n:
+            parts.append(chr(((b & 15) << 12) | ((data[i + 1] & 63) << 6) | (data[i + 2] & 63)))
+            i += 3
+        elif i + 3 < n:
+            parts.append(chr(((b & 7) << 18) | ((data[i + 1] & 63) << 12) | ((data[i + 2] & 63) << 6) | (data[i + 3] & 63)))
+            i += 4
+        else:
+            parts.append(chr(65533))
+            i += 1
+    return "".join(parts)

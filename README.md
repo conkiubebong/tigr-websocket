@@ -1,67 +1,109 @@
 # tigr-websocket
 
-Pure Tigr WebSocket frame codec, informed by Rust `tungstenite` and Go
-`gorilla/websocket`. It provides bounded frame parsing and server-frame
-serialization without opening sockets.
+WebSocket (RFC 6455) for Tigr: a sans-IO frame codec and connection state machine over `list[int]` bytes, plus handshake helpers. No sockets, clocks or threads inside the core.
 
 ## Capabilities
 
-Install with `daomai install tigr-websocket`. Imports: `tigr_websocket`. No external Tigr packages. Localhost sessions use the built-in `net` module. Verified targets: Windows x64 and Linux x64. See the [consumer example](#install-and-import).
+Install with `daomai install tigr-websocket`. Import `tigr_websocket`. No other Tigr modules are needed. The experimental loopback session helpers use the built-in `net` module. Verified targets: Windows x64 and Linux x64.
 
-| Task | Public API | Source owner |
-| --- | --- | --- |
-| Parse and unmask WebSocket frames or serialize unmasked server frames | `WsFrame`, `parse_frame`, `serialize_frame` | `tigr_websocket.tg` |
-| Build and check basic upgrade handshakes | `websocket_accept_key`, `websocket_client_handshake`, `websocket_validate_handshake_response` | `tigr_websocket.tg` |
-| Operate an experimental native loopback session | `WsSession`, `websocket_open_localhost`, `websocket_set_limits`, `websocket_send`, `websocket_receive`, `websocket_close` | `tigr_websocket.tg` |
+| Task | Public API |
+| --- | --- |
+| Encode and decode frames of any size (masking, 16 and 64-bit lengths) | `encode_frame`, `encode_header`, `decode_header`, `mask_bytes`, `FrameHeader` |
+| Run a connection: fragmentation, ping/pong, close handshake, UTF-8 check, limits | `ws_client`, `ws_server`, `WsConn`, `WsEvent`, `EV_*`, `CLOSE_*` |
+| Validate UTF-8 incrementally, convert str and bytes | `Utf8State`, `utf8_validate`, `utf8_encode`, `utf8_decode` |
+| Server and client opening handshake from already parsed HTTP fields | `server_accept`, `client_request`, `client_check_response`, `accept_key`, `generate_key` |
+| Digest helpers used by the handshake | `sha1`, `b64_encode`, `b64_decode` |
+| v0.1 str-based API (kept) | `WsFrame`, `parse_frame`, `serialize_frame`, `websocket_accept_key`, `websocket_client_handshake`, `websocket_validate_handshake_response`, `WsSession`, `websocket_open_localhost`, `websocket_set_limits`, `websocket_send`, `websocket_receive`, `websocket_close` |
 
-The server-oriented codec reads one frame at a time. Experimental native loopback sessions do a single read per handshake or frame. They lack full stream assembly, client masking and a general client lifecycle.
+Not included: permessage-deflate (RFC 7692), TLS, a socket adapter (a thin adapter on `tigr-net` will follow). Reserved bits are therefore always a protocol error.
 
-## Install and import
+## Example
 
-```sh
-daomai install tigr-websocket
+```python
+from tigr_websocket import ws_server, ws_client, EV_TEXT, EV_CLOSE
+
+client = ws_client(entropy)        # entropy: 16+ random bytes from your RNG (list[int])
+server = ws_server()
+
+client.send_text("hello")
+server.feed(client.take_output())  # bytes that came off the socket
+for ev in server.take_events():
+    if ev.kind == EV_TEXT:
+        print(ev.text)             # hello
+        server.send_text("echo " + ev.text)
+        server.send_close(1000, "bye")
+client.feed(server.take_output())  # then write server.take_output() to the socket
 ```
 
-The distribution exposes `tigr_websocket.tg` as `tigr_websocket`. Save this as `app.tg` and run `daomai run app.tg`:
+Loop: read bytes from the transport, `feed`, handle `take_events()`, write `take_output()`; stop when `is_closed()`. Ping is answered automatically (`auto_pong`), a received close frame is echoed, and a protocol violation queues the matching close frame (1002, 1007, 1009) and produces one `EV_ERROR` event; close the transport after writing it.
 
-```tigr
-from tigr_websocket import WsFrame, serialize_frame
+Handshake (HTTP is parsed by `tigr-http`; headers are a `dict[str, str]`):
 
-wire = serialize_frame(WsFrame(True, 1, False, "hello"))
-assert wire == chr(129) + chr(5) + "hello"
-print("WebSocket frame encoded")
+```python
+from tigr_websocket import server_accept, client_request, client_check_response, generate_key
+
+hs = server_accept(req.method, req.version, req.headers, ["chat"])
+if hs.ok: write(hs.response)       # 101 with Sec-WebSocket-Accept and the chosen subprotocol
+else:     write(hs.response)       # 400, 405 or 426 with Sec-WebSocket-Version: 13
 ```
 
-Use the framing helpers for masking-aware frame parsing or unmasked server-frame serialization. The localhost session helpers are experimental and require native TCP. They use one read per response or frame and do not assemble a TCP stream. The handshake check is a basic protocol check. The session uses the same server-oriented codec and is unsuitable as a general WebSocket client.
-
-```sh
-daomai run --path . tests/websocket_probe.tg
-daomai build tests/websocket_probe.tg --path . --release -o websocket-probe
-```
-
-The codec probe runs without a network connection. DaoMai 0.2.2 and 0.2.3 reject the SHA-1 helper under `run --strict` with E0406. `tests/websocket_native_probe.tg` checks local connection failure and session limits in a native build. Build `tests/default_handshake.tg` as a native executable and pass it to `python tests/default_handshake_peer.py /path/to/executable localhost` to check an actual loopback upgrade using the default limit. Licensed under [MIT](LICENSE).
-
-## API reference
-
-Import each symbol with `from tigr_websocket import <name>`. Frame wire strings use one character per byte in this API. Supply trusted, prevalidated components when constructing a handshake request.
+## API
 
 | API | Behavior |
 | --- | --- |
-| `WsFrame(fin, opcode, masked, payload)` | Hold the FIN flag, opcode, source masking flag and payload. An opcode of `-1` denotes an invalid decode. |
-| `parse_frame(raw, max_payload=1048576)` | Parse and unmask a frame up to 65,535 bytes and within the caller's limit. A framing failure returns opcode `-1`. The function reads one frame and does not report how many bytes it consumed. |
-| `serialize_frame(frame, max_payload=1048576)` | Return one unmasked server frame or `""` on a detected invalid field or size. |
-| `websocket_accept_key(sec_websocket_key)` | Calculate the response accept value from a caller-provided client key. |
-| `websocket_client_handshake(path, host, sec_websocket_key)` | Format the HTTP upgrade request. An empty path becomes `/`. The caller supplies the key. |
-| `websocket_validate_handshake_response(raw, sec_websocket_key)` | Check for the expected switching status and upgrade header text. Use a complete response from a trusted peer. |
-| `WsSession()` | Create a closed handle with `ready=False` and default payload and handshake limits. |
-| `websocket_open_localhost(host, port, path, key, max_handshake=4096)` | Attempt a native TCP handshake with a loopback peer. Use `127.0.0.1` or `localhost`. The handshake limit accepts 128 to 4096 bytes and defaults to 4096. A refused connection leaves the session closed. Check `ready` before use. |
-| `websocket_set_limits(session, max_payload, max_handshake)` | Update limits on a closed session. Return false for an active session or out-of-range limits. |
-| `websocket_send(session, frame)` | Send an unmasked serialized frame and return the native send count. Return `-1` if the session is closed or the frame is rejected. |
-| `websocket_receive(session, max_payload=1048576)` | Read once and pass the result to the masked frame parser. A closed session or detected decode error gives opcode `-1`. |
-| `websocket_close(session)` | Close its native handle if present and clear `ready`. |
+| `ws_client(entropy)` / `ws_server()` | Create `WsConn`. A client masks every frame and rejects masked server frames; a server requires masked client frames. |
+| `conn.feed(data) -> int` | Add received bytes, process all complete frames, return the number of new events. Any chunking gives the same result. |
+| `conn.take_events()` / `conn.take_output()` | Drain events (`WsEvent.kind`, `data`, `text`, `code`, `reason`) / bytes to send. |
+| `conn.send_text(s)`, `send_binary(b)`, `send_message(binary, b)` | Send a whole message; split into frames of `max_send_frame` bytes when that is above 0. Return `False` when refused (closed, bad UTF-8, fragmented send open). |
+| `conn.send_fragment(binary, b, fin)` | Send one frame of a message you build yourself; text is UTF-8 checked across fragments. |
+| `conn.send_ping(b)`, `send_pong(b)` | At most 125 bytes. |
+| `conn.send_close(code, reason)` | Code 0 sends an empty close; otherwise a wire-legal code (1000-1003, 1007-1013, 3000-4999) and a reason of at most 123 bytes. |
+| `conn.max_frame`, `conn.max_message` | Limits (defaults 16 MiB and 64 MiB, the tungstenite defaults). A frame whose header already exceeds them fails with 1009 before any payload is buffered. |
+| `conn.auto_pong`, `conn.is_closed()` | Pong replies on/off; true after the closing handshake or a failure. |
+| `conn.add_entropy(b)`, `conn.push_mask_bytes(b)`, `conn.fixed_mask` | Client mask keys: seeded xorshift128 by default; pushed bytes (4 per frame) override it; `fixed_mask` is for tests. |
+| `encode_frame(fin, rsv, opcode, payload, mask)` | One frame as `list[int]`; `mask` is `[]` or 4 bytes. |
+| `decode_header(buf, pos, end)` | `FrameHeader` with `status` `HDR_OK`, `HDR_INCOMPLETE` or `HDR_ERROR`; rejects reserved opcodes, fragmented or over-long control frames and a 64-bit length with the top bit set. |
+| `server_accept(method, version, headers, protocols)` | Checks GET, HTTP/1.1, Upgrade, Connection, version 13 and a 16-byte key; returns `ServerHandshake(ok, status, error, key, protocol, response)`. Origin policy stays with the caller. |
+| `client_request(host, path, key, protocols, extra_headers)` / `client_check_response(status, headers, key, protocols)` | Client side; the response check verifies the accept value and refuses unrequested extensions or subprotocols. |
 
+## Design
 
-## Module map
+- Sans-IO state machine fed bytes, returning events and bytes, as in Rust `tungstenite`'s protocol layer and `h2`; the I/O adapter stays thin and is easy to test without sockets.
+- Bytes are `list[int]`, not `str`. v0.1 used one character per byte and capped payloads at 65535, so it could not carry video frames. Lengths up to 2^63-1 are now encoded and decoded; memory is bounded by the limits.
+- Limits are checked from the frame header, so a hostile 4 GiB length costs nothing.
+- Text is validated incrementally (a Hoehrmann-style range check per lead byte), failing on the first bad byte (close 1007), including a sequence split across fragments. `gorilla/websocket` leaves this to the application; we follow `tungstenite` and the RFC.
+- No RNG is baked in: the caller supplies entropy. The default mask generator is xorshift128 seeded from it, which is unpredictable enough for ordinary use but not a CSPRNG; pass CSPRNG bytes with `push_mask_bytes` if you face hostile proxies.
+- `list[int]` costs 8 bytes per byte and `extend` is slower than a slice copy on the native backend, so the hot paths use slices, preallocated output and hand over ownership of buffers instead of copying.
 
-See [MODULE_MAP.md](MODULE_MAP.md) for source ownership, public API signatures and import/dependency edges.
+## Performance
 
+Measured with `daomai build --release` (v0.2.4, Windows x64, one run of `tests/bench_throughput.tg`):
+
+| Operation | Throughput |
+| --- | --- |
+| `mask_bytes` (mask or unmask) | about 95 MB/s |
+| Client send + server receive of 1 MB binary messages in 64 KiB frames (two masking passes) | about 22 MB/s |
+| UTF-8 encode + validate | about 26 MB/s |
+
+These are ceilings of the `list[int]` representation on the current compiler; a native byte-buffer type would be several times faster.
+
+## Tests
+
+```sh
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 -Daomai path\to\daomai.exe
+```
+
+- `tests/test_conn.tg`: RFC 6455 section 5.7 examples, SHA-1 and Base64 vectors, UTF-8 edge cases, round trips, 300 KB messages in odd chunks, fragmentation, failures and limits, close handshake, handshake helpers, v0.1 API (75 checks).
+- `tests/test_golden.tg`: 288 checks against output of `tungstenite` 0.30.0 and `gorilla/websocket` 1.5.3 in `tests/golden/*.txt`: frame encodings (text, binary, lengths 0 to 65536, masked, control, close) and 71 stream-decoding cases, each also fed byte by byte. `tests/golden/regenerate.ps1` rebuilds the vectors.
+- Documented differences from gorilla: it does not validate UTF-8 and accepts a one-byte close payload; we follow tungstenite. Large masked frames written by gorilla are split into 4 KiB frames and are not compared.
+- `tests/websocket_probe.tg`, `tests/websocket_native_probe.tg`: v0.1 API.
+- Autobahn|Testsuite was not run (no Python or Docker is used here); its framing, fragmentation, UTF-8 and close-code categories are covered by the golden cases.
+- Really run: Windows x64 (interpreter and native) and Linux x64 (`--target linux-x64`, executed in WSL Debian, test_conn and test_golden).
+
+## Breaking changes
+
+v0.2.0 removes none of the v0.1 names. Behavior changes: `parse_frame` and `serialize_frame` accept payloads above 65535 bytes (64-bit lengths) and reject reserved opcodes 4 to 7; `websocket_accept_key` now uses the new `accept_key`. The module is a package (`tigr_websocket/__init__.tg`) instead of one file, with the same import name. Migration: new code should use `WsConn`; the str API stays for existing users.
+
+## Origin
+
+Implemented from RFC 6455, with `tungstenite` (Rust, MIT OR Apache-2.0, 0.30.0, https://github.com/snapview/tungstenite-rs) and `gorilla/websocket` (Go, BSD-2-Clause, 1.5.3, https://github.com/gorilla/websocket) used as behavior references and to produce golden vectors; no source code was copied. Their license texts are in `LICENSE-UPSTREAM`. `coder/websocket` informed the limit and close-handshake design. Module license: MIT (`LICENSE`).

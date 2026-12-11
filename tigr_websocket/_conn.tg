@@ -1,0 +1,428 @@
+﻿"""Sans-IO WebSocket connection (RFC 6455): feed received bytes in, take events and
+bytes to send out. It never touches a socket, a clock or an operating-system RNG."""
+
+from ._frame import (
+    FrameHeader, HDR_INCOMPLETE, HDR_ERROR, OP_CONTINUATION, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG,
+    decode_header, encode_frame, mask_bytes, valid_close_code,
+)
+from ._utf8 import Utf8State, utf8_decode, utf8_encode
+
+ROLE_CLIENT: int = 0
+ROLE_SERVER: int = 1
+
+EV_TEXT: int = 1
+EV_BINARY: int = 2
+EV_CLOSE: int = 8
+EV_PING: int = 9
+EV_PONG: int = 10
+EV_ERROR: int = -1
+
+CLOSE_NORMAL: int = 1000
+CLOSE_GOING_AWAY: int = 1001
+CLOSE_PROTOCOL: int = 1002
+CLOSE_UNSUPPORTED: int = 1003
+CLOSE_NO_STATUS: int = 1005
+CLOSE_INVALID_DATA: int = 1007
+CLOSE_POLICY: int = 1008
+CLOSE_TOO_BIG: int = 1009
+CLOSE_INTERNAL: int = 1011
+
+
+class WsEvent:
+    """One thing that happened on the connection.
+
+    kind EV_TEXT / EV_BINARY: a complete message; `data` holds the bytes and, for text, `text` the str.
+    kind EV_PING / EV_PONG: `data` is the application data.
+    kind EV_CLOSE: the peer's close frame; `code` is 1005 when it carried none, `reason` its text.
+    kind EV_ERROR: the connection failed; `code` is the close code sent to the peer, `reason` says why.
+    """
+
+    kind: int
+    data: list[int]
+    text: str
+    code: int
+    reason: str
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.data = []
+        self.text = ""
+        self.code = 0
+        self.reason = ""
+
+
+class WsConn:
+    """Connection state machine for one endpoint. Build with `ws_client` or `ws_server`."""
+
+    role: int
+    max_frame: int
+    max_message: int
+    max_send_frame: int
+    auto_pong: bool
+    inbuf: list[int]
+    inpos: int
+    outbuf: list[int]
+    events: list[WsEvent]
+    msg_op: int
+    msg_data: list[int]
+    msg_utf8: Utf8State
+    send_op: int
+    send_utf8: Utf8State
+    sent_close: bool
+    recv_close: bool
+    dead: bool
+    fixed_mask: list[int]
+    pool: list[int]
+    rx0: int
+    rx1: int
+    rx2: int
+    rx3: int
+
+    def __init__(self, role: int, entropy: list[int]) -> None:
+        self.role = role
+        self.max_frame = 16777216
+        self.max_message = 67108864
+        self.max_send_frame = 0
+        self.auto_pong = True
+        self.inbuf = []
+        self.inpos = 0
+        self.outbuf = []
+        self.events = []
+        self.msg_op = 0
+        self.msg_data = []
+        self.msg_utf8 = Utf8State()
+        self.send_op = 0
+        self.send_utf8 = Utf8State()
+        self.sent_close = False
+        self.recv_close = False
+        self.dead = False
+        self.fixed_mask = []
+        self.pool = []
+        self.rx0 = 123456789
+        self.rx1 = 362436069
+        self.rx2 = 521288629
+        self.rx3 = 88675123
+        self.add_entropy(entropy)
+
+    def add_entropy(self, entropy: list[int]) -> None:
+        """Mix caller-supplied random bytes into the mask generator (use >= 16 bytes from a real RNG)."""
+        i: int = 0
+        n: int = len(entropy)
+        while i < n:
+            w: int = (entropy[i] << 24) | (entropy[(i + 1) % n] << 16) | (entropy[(i + 2) % n] << 8) | entropy[(i + 3) % n]
+            slot: int = (i // 4) % 4
+            if slot == 0:
+                self.rx0 = self.rx0 ^ w
+            elif slot == 1:
+                self.rx1 = self.rx1 ^ w
+            elif slot == 2:
+                self.rx2 = self.rx2 ^ w
+            else:
+                self.rx3 = self.rx3 ^ w
+            i += 4
+        if self.rx0 == 0 and self.rx1 == 0 and self.rx2 == 0 and self.rx3 == 0:
+            self.rx0 = 1
+
+    def push_mask_bytes(self, key_bytes: list[int]) -> None:
+        """Queue bytes (from a CSPRNG) that are consumed four at a time as client mask keys."""
+        self.pool.extend(key_bytes)
+
+    def is_closed(self) -> bool:
+        """True once no more frames will be accepted: the handshake finished or the connection failed."""
+        return self.dead or (self.sent_close and self.recv_close)
+
+    def _next_mask(self) -> list[int]:
+        if len(self.fixed_mask) == 4:
+            return self.fixed_mask
+        if len(self.pool) >= 4:
+            key: list[int] = self.pool[0:4]
+            del self.pool[0:4]
+            return key
+        t: int = self.rx0 ^ ((self.rx0 << 11) & 4294967295)
+        self.rx0 = self.rx1
+        self.rx1 = self.rx2
+        self.rx2 = self.rx3
+        self.rx3 = (self.rx3 ^ (self.rx3 >> 19)) ^ (t ^ (t >> 8))
+        w: int = self.rx3 & 4294967295
+        return [(w >> 24) & 255, (w >> 16) & 255, (w >> 8) & 255, w & 255]
+
+    def _emit(self, fin: bool, opcode: int, payload: list[int]) -> None:
+        mask: list[int] = []
+        if self.role == ROLE_CLIENT:
+            mask = self._next_mask()
+        frame: list[int] = encode_frame(fin, 0, opcode, payload, mask)
+        if len(self.outbuf) == 0:
+            self.outbuf = frame
+        else:
+            self.outbuf.extend(frame)
+
+    # ---- receiving -------------------------------------------------------
+
+    def feed(self, data: list[int]) -> int:
+        """Add received bytes and process every complete frame. Returns the number of new events."""
+        before: int = len(self.events)
+        if self.dead or self.recv_close:
+            return 0
+        if len(self.inbuf) == 0:
+            self.inbuf = data[0:]
+        else:
+            self.inbuf.extend(data)
+        self._process()
+        return len(self.events) - before
+
+    def _process(self) -> None:
+        while not self.dead and not self.recv_close:
+            end: int = len(self.inbuf)
+            h: FrameHeader = decode_header(self.inbuf, self.inpos, end)
+            if h.status == HDR_INCOMPLETE:
+                break
+            if h.status == HDR_ERROR:
+                self._fail(CLOSE_PROTOCOL, h.error)
+                break
+            if h.rsv != 0:
+                self._fail(CLOSE_PROTOCOL, "reserved bits set without a negotiated extension")
+                break
+            if self.role == ROLE_SERVER and not h.masked:
+                self._fail(CLOSE_PROTOCOL, "client frame is not masked")
+                break
+            if self.role == ROLE_CLIENT and h.masked:
+                self._fail(CLOSE_PROTOCOL, "server frame is masked")
+                break
+            if h.opcode < 8:
+                if h.length > self.max_frame:
+                    self._fail(CLOSE_TOO_BIG, "frame payload exceeds the frame limit")
+                    break
+                if len(self.msg_data) + h.length > self.max_message:
+                    self._fail(CLOSE_TOO_BIG, "message exceeds the message limit")
+                    break
+            total: int = h.header_len + h.length
+            if end - self.inpos < total:
+                break
+            start: int = self.inpos + h.header_len
+            payload: list[int] = []
+            if h.masked:
+                payload = mask_bytes(self.inbuf, start, start + h.length, h.mask)
+            else:
+                payload = self.inbuf[start:start + h.length]
+            self.inpos += total
+            self._on_frame(h.fin, h.opcode, payload)
+        if self.inpos > 0:
+            if self.inpos >= len(self.inbuf):
+                self.inbuf = []
+            else:
+                self.inbuf = self.inbuf[self.inpos:]
+            self.inpos = 0
+        if self.dead or self.recv_close:
+            self.inbuf = []
+
+    def _fail(self, code: int, why: str) -> None:
+        if not self.sent_close:
+            self._send_close_frame(code, "")
+        ev: WsEvent = WsEvent(EV_ERROR)
+        ev.code = code
+        ev.reason = why
+        self.events.append(ev)
+        self.dead = True
+
+    def _on_frame(self, fin: bool, opcode: int, payload: list[int]) -> None:
+        if opcode == OP_PING:
+            ev: WsEvent = WsEvent(EV_PING)
+            ev.data = payload
+            self.events.append(ev)
+            if self.auto_pong and not self.sent_close:
+                self._emit(True, OP_PONG, payload)
+            return
+        if opcode == OP_PONG:
+            ev2: WsEvent = WsEvent(EV_PONG)
+            ev2.data = payload
+            self.events.append(ev2)
+            return
+        if opcode == OP_CLOSE:
+            self._on_close(payload)
+            return
+        if opcode == OP_CONTINUATION:
+            if self.msg_op == 0:
+                self._fail(CLOSE_PROTOCOL, "continuation frame without a message to continue")
+                return
+        else:
+            if self.msg_op != 0:
+                self._fail(CLOSE_PROTOCOL, "new data frame while a fragmented message is open")
+                return
+            self.msg_op = opcode
+        if self.msg_op == OP_TEXT:
+            if not self.msg_utf8.feed(payload, 0, len(payload)):
+                self._fail(CLOSE_INVALID_DATA, "text message is not valid UTF-8")
+                return
+        if len(self.msg_data) == 0:
+            self.msg_data = payload
+        else:
+            self.msg_data.extend(payload)
+        if not fin:
+            return
+        if self.msg_op == OP_TEXT and not self.msg_utf8.complete():
+            self._fail(CLOSE_INVALID_DATA, "text message ends inside a UTF-8 sequence")
+            return
+        done: WsEvent = WsEvent(EV_TEXT)
+        if self.msg_op == OP_BINARY:
+            done = WsEvent(EV_BINARY)
+        else:
+            done.text = utf8_decode(self.msg_data)
+        done.data = self.msg_data
+        self.events.append(done)
+        self.msg_data = []
+        self.msg_op = 0
+        self.msg_utf8 = Utf8State()
+
+    def _on_close(self, payload: list[int]) -> None:
+        n: int = len(payload)
+        code: int = CLOSE_NO_STATUS
+        reason: str = ""
+        if n == 1:
+            self._fail(CLOSE_PROTOCOL, "close frame with a one-byte payload")
+            return
+        if n >= 2:
+            code = (payload[0] << 8) | payload[1]
+            if not valid_close_code(code):
+                self._fail(CLOSE_PROTOCOL, "close frame with an invalid status code")
+                return
+            tail: Utf8State = Utf8State()
+            if not tail.feed(payload, 2, n) or not tail.complete():
+                self._fail(CLOSE_INVALID_DATA, "close reason is not valid UTF-8")
+                return
+            reason = utf8_decode(payload[2:])
+        ev: WsEvent = WsEvent(EV_CLOSE)
+        ev.code = code
+        ev.reason = reason
+        ev.data = payload
+        self.events.append(ev)
+        self.recv_close = True
+        if not self.sent_close:
+            if n >= 2:
+                self._emit(True, OP_CLOSE, payload[0:2])
+            else:
+                self._emit(True, OP_CLOSE, [])
+            self.sent_close = True
+
+    def take_events(self) -> list[WsEvent]:
+        """Return and clear the queued events, oldest first."""
+        out: list[WsEvent] = self.events
+        self.events = []
+        return out
+
+    def take_output(self) -> list[int]:
+        """Return and clear the bytes that must be written to the transport."""
+        out: list[int] = self.outbuf
+        self.outbuf = []
+        return out
+
+    # ---- sending ---------------------------------------------------------
+
+    def _can_send_data(self) -> bool:
+        return not self.sent_close and not self.dead
+
+    def send_text(self, text: str) -> bool:
+        """Send one text message (split by `max_send_frame` if set)."""
+        return self.send_message(False, utf8_encode(text))
+
+    def send_binary(self, data: list[int]) -> bool:
+        """Send one binary message (split by `max_send_frame` if set)."""
+        return self.send_message(True, data)
+
+    def send_message(self, binary: bool, data: list[int]) -> bool:
+        """Send a whole message. Text must be valid UTF-8. Refused while a fragmented send is open."""
+        if not self._can_send_data() or self.send_op != 0:
+            return False
+        op: int = OP_TEXT
+        if binary:
+            op = OP_BINARY
+        else:
+            v: Utf8State = Utf8State()
+            if not v.feed(data, 0, len(data)) or not v.complete():
+                return False
+        size: int = self.max_send_frame
+        if size <= 0 or len(data) <= size:
+            self._emit(True, op, data)
+            return True
+        at: int = 0
+        n: int = len(data)
+        while at < n:
+            stop: int = at + size
+            if stop > n:
+                stop = n
+            self._emit(stop >= n, op, data[at:stop])
+            op = OP_CONTINUATION
+            at = stop
+        return True
+
+    def send_fragment(self, binary: bool, data: list[int], fin: bool) -> bool:
+        """Send one frame of a message built by the caller; `binary` only matters for the first one."""
+        if not self._can_send_data():
+            return False
+        op: int = OP_CONTINUATION
+        if self.send_op == 0:
+            op = OP_TEXT
+            if binary:
+                op = OP_BINARY
+        is_text: bool = self.send_op == OP_TEXT or (self.send_op == 0 and not binary)
+        if is_text:
+            trial: Utf8State = Utf8State()
+            trial.need = self.send_utf8.need
+            trial.lo = self.send_utf8.lo
+            trial.hi = self.send_utf8.hi
+            if not trial.feed(data, 0, len(data)):
+                return False
+            if fin and not trial.complete():
+                return False
+            self.send_utf8 = trial
+        if self.send_op == 0:
+            self.send_op = op
+        self._emit(fin, op, data)
+        if fin:
+            self.send_op = 0
+            self.send_utf8 = Utf8State()
+        return True
+
+    def send_ping(self, data: list[int]) -> bool:
+        """Send a ping (<= 125 bytes). Allowed between fragments of a message."""
+        if not self._can_send_data() or len(data) > 125:
+            return False
+        self._emit(True, OP_PING, data)
+        return True
+
+    def send_pong(self, data: list[int]) -> bool:
+        """Send an unsolicited pong (<= 125 bytes)."""
+        if not self._can_send_data() or len(data) > 125:
+            return False
+        self._emit(True, OP_PONG, data)
+        return True
+
+    def _send_close_frame(self, code: int, reason: str) -> None:
+        payload: list[int] = []
+        if code != 0:
+            payload.append(code >> 8)
+            payload.append(code & 255)
+            payload.extend(utf8_encode(reason))
+        self._emit(True, OP_CLOSE, payload)
+        self.sent_close = True
+
+    def send_close(self, code: int, reason: str) -> bool:
+        """Start the closing handshake. `code` 0 sends an empty close frame; otherwise it must be a
+        code that may appear on the wire and `reason` at most 123 bytes of UTF-8."""
+        if self.sent_close or self.dead:
+            return False
+        if code != 0:
+            if not valid_close_code(code) or len(utf8_encode(reason)) > 123:
+                return False
+        self._send_close_frame(code, reason)
+        return True
+
+
+def ws_client(entropy: list[int]) -> WsConn:
+    """Client endpoint: masks every frame. `entropy` seeds the mask generator (see README)."""
+    return WsConn(ROLE_CLIENT, entropy)
+
+
+def ws_server() -> WsConn:
+    """Server endpoint: sends unmasked frames and requires masked client frames."""
+    return WsConn(ROLE_SERVER, [])
+
