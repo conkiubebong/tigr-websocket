@@ -15,6 +15,7 @@ Install with `daomai install tigr-websocket`. The sans-IO core (`tigr_websocket`
 | Extension header parsing, permessage-deflate negotiation (strings only) | `parse_extensions`, `parse_window_bits`, `ExtParam`, `ExtOffer`, `PmdConfig`, `PmdParams`, `pmd_server_negotiate`, `pmd_client_offer`, `pmd_client_accept` | `tigr_websocket/_ext.tg` |
 | permessage-deflate codec over `WsConn` | `Pmd` (`compress`, `decompress`, `send_message`, `send_text`, `send_binary`, `take_events`, `decode_events`, `try_decompress`, `take_plain`), `pmd_new`, `pmd_attach` | `tigr_websocket/permessage_deflate.tg` |
 | Client and server over tigr-net sockets, blocking and poll-friendly | `WsSocket`, `WsConfig`, `UrlParts`, `ws_connect`, `ws_accept`, `ws_server_socket`, `ws_client_socket`, `parse_ws_url`, `ST_HANDSHAKE`, `ST_OPEN`, `ST_CLOSING`, `ST_CLOSED`, `ST_FAILED`, `WS_E_HANDSHAKE`, `WS_E_PROTOCOL`, `WS_E_ABNORMAL`, `WS_E_PONG_TIMEOUT`, `CLOSE_ABNORMAL` | `tigr_websocket/netio.tg` |
+| tigr-task integration: drive `WsSocket` from an event loop without blocking | `WsTaskConn`, `ws_task_serve`, `ws_task_connect` | `tigr_websocket/task_io.tg` |
 | SHA-1 and Base64 | `sha1`, `b64_encode`, `b64_decode` | `tigr_websocket/_sha1.tg` |
 | v0.1 str API and loopback session | `WsFrame`, `parse_frame`, `serialize_frame`, `websocket_accept_key`, `websocket_client_handshake`, `websocket_validate_handshake_response`, `WsSession`, `websocket_open_localhost`, `websocket_set_limits`, `websocket_send`, `websocket_receive`, `websocket_close` | `tigr_websocket/_legacy.tg` |
 
