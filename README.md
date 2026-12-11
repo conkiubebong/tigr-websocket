@@ -4,6 +4,20 @@ Pure Tigr WebSocket frame codec, informed by Rust `tungstenite` and Go
 `gorilla/websocket`. It provides bounded frame parsing and server-frame
 serialization without opening sockets.
 
+## Capabilities
+
+Install with `daomai install tigr-websocket`. Imports: `tigr_websocket`. No external Tigr packages. Localhost sessions use the built-in `net` module. Verified targets: Windows x64 and Linux x64. See the [consumer example](#install-and-import).
+
+| Task | Public API | Source owner |
+| --- | --- | --- |
+| Parse and unmask WebSocket frames or serialize unmasked server frames | `WsFrame`, `parse_frame`, `serialize_frame` | `tigr_websocket.tg` |
+| Build and check basic upgrade handshakes | `websocket_accept_key`, `websocket_client_handshake`, `websocket_validate_handshake_response` | `tigr_websocket.tg` |
+| Operate an experimental native loopback session | `WsSession`, `websocket_open_localhost`, `websocket_set_limits`, `websocket_send`, `websocket_receive`, `websocket_close` | `tigr_websocket.tg` |
+
+The server-oriented codec reads one frame at a time. Experimental native loopback sessions do a single read per handshake or frame. They lack full stream assembly, client masking and a general client lifecycle.
+
+## Install and import
+
 ```sh
 daomai install tigr-websocket
 ```
