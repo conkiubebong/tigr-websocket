@@ -1,7 +1,7 @@
 {
   "name": "tigr-websocket",
   "description": "WebSocket (RFC 6455) and permessage-deflate (RFC 7692) for Tigr: sans-IO frame codec and connection state machine, compression codec, and a client and server socket adapter on tigr-net with the HTTP upgrade by tigr-http.",
-  "latest": "v0.2.0",
+  "latest": "v0.3.0",
   "versions": {
     "v0.1.5": {
       "url": "https://github.com/conkiubebong/tigr-websocket/releases/download/v0.1.5/tigr-websocket-v0.1.5.zip",
@@ -14,6 +14,16 @@
       "sha256": "fb60825cd4f760d3671694a6aef9e20a9cebfb98457ca175f73f5358f643cc80",
       "date": "2026-12-12",
       "dependencies": {}
+    },
+    "v0.3.0": {
+      "url": "https://github.com/conkiubebong/tigr-websocket/releases/download/v0.3.0/tigr-websocket-v0.3.0.zip",
+      "sha256": "60ec45383d5fd3746c5d35ae092b364686ab010b4910d84b3397d1bf4484af94",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-net": "v0.1.1",
+        "tigr-http": "v0.2.0",
+        "tigr-deflate": "v0.2.0"
+      }
     }
   },
   "imports": [
