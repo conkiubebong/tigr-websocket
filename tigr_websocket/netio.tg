@@ -1,0 +1,972 @@
+"""WebSocket over tigr-net sockets, client and server, with the opening handshake run by tigr-http.
+
+Imports: `tigr_net` (sockets), `tigr_http` (upgrade handshake: `PullSession` on the server side,
+`ClientConn` on the client side), `tigr_websocket.permessage_deflate` (tigr-deflate). Build natively
+(`daomai build`); sockets do not work under `daomai run`. On Linux put the one-line `tigr_net_sys.tg`
+of tigr-net next to the program (see its README).
+
+One `WsSocket` owns one TCP connection and runs the sans-IO `WsConn` over it. Everything is plain
+functions and concrete classes (no virtual calls, no module variables) so it also builds for
+linux-x64 with DaoMai 0.2.4. Two ways to drive it:
+
+Blocking:
+
+    ws = ws_connect("ws://127.0.0.1:8080/chat", WsConfig())      # or ws_accept(conn, cfg) on a server
+    ws.send_text("hello")
+    ev = ws.recv(5000)               # next event; ev.kind == 0 (EV_NONE) on timeout
+    ws.close(1000, "bye")
+
+Poll-friendly, one thread serving many sockets (readiness from `tigr_net.Poller`):
+
+    ws = ws_server_socket(conn, cfg)              # no I/O yet
+    poller.add(ws.fd(), token, ws.interest())
+    ... when the poller reports EV_READ:   ws.on_readable()
+    ... when it reports EV_WRITE:          ws.on_writable()
+    ev = ws.next_event()                          # drain until kind == 0
+    ws.queue_text("echo")                         # queue only; the loop writes when writable
+    poller.modify(ws.fd(), ws.interest())         # after queueing: interest may now include WRITABLE
+
+`on_readable` and `on_writable` perform one non-blocking `try_read` / `try_write` (the handshake runs
+inside them too, so a slow client cannot stall the loop). Call `tick()` now and then (for example after
+each poller timeout) to send keep-alive pings and detect a dead peer.
+"""
+
+from tigr_net import Conn, Listener, dial, listen, now_ms, deadline_after, remaining_ms, err_name, wait_fd
+from tigr_net import READABLE, WRITABLE, EV_READ, EV_WRITE
+from tigr_net import NET_E_WOULDBLOCK, NET_E_TIMEOUT, NET_E_EOF, NET_E_CLOSED, NET_E_UNSUPPORTED, NET_E_BADADDR, NET_E_INVAL, NET_E_INTR
+from tigr_http.conn import ClientConn, Event, EV_HEAD, EV_ERROR as HTTP_EV_ERROR, EV_NEED_DATA, EV_CLOSED, EV_INFO, PH_UPGRADED
+from tigr_http.headers import Headers
+from tigr_http.message import Limits, Request, Response
+from tigr_http.pull import PullSession
+from ._conn import (
+    WsConn, WsEvent, ws_client, ws_server, ROLE_CLIENT, ROLE_SERVER, EV_NONE, EV_TEXT, EV_BINARY, EV_CLOSE,
+    EV_PING, EV_PONG, EV_ERROR, CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_PROTOCOL, CLOSE_POLICY,
+)
+from ._ext import PmdConfig, PmdParams, pmd_server_negotiate, pmd_client_offer, pmd_client_accept
+from ._handshake import ServerHandshake, ClientHandshake, server_accept, client_check_upgrade, accept_key, generate_key
+from ._utf8 import utf8_encode
+from .permessage_deflate import Pmd, pmd_new, pmd_attach
+
+ST_HANDSHAKE: int = 0
+ST_OPEN: int = 1
+ST_CLOSING: int = 2
+ST_CLOSED: int = 3
+ST_FAILED: int = 4
+
+WS_E_HANDSHAKE: int = -7001
+WS_E_PROTOCOL: int = -7002
+WS_E_ABNORMAL: int = -7003
+WS_E_PONG_TIMEOUT: int = -7004
+
+CLOSE_ABNORMAL: int = 1006
+
+_CHUNK: int = 65536
+
+
+def _zeros(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+class WsConfig:
+    """Settings of one WebSocket endpoint (both roles unless noted). Fields are plain values; change them
+    after construction.
+
+    `protocols`: subprotocols we support (server) or ask for (client). `origins`: allowed Origin values
+    (server; empty = any). `path`: required request path (server; empty = any). `extra_names` and
+    `extra_values`: more request headers (client; use `add_header`). `pmd`: permessage-deflate settings
+    (`pmd.enabled = True` turns compression on). Limits `max_frame` and `max_message` default to 16 MiB;
+    `max_send_frame` above 0 splits outgoing messages into frames of that size. Times are
+    milliseconds: `handshake_timeout_ms` (client: dial plus handshake in the blocking calls),
+    `write_timeout_ms` (blocking flush), `close_timeout_ms` (wait for the peer's close frame in `close`),
+    `ping_interval_ms` above 0 sends a ping after that much idle time and fails the socket when no
+    traffic arrives within `pong_timeout_ms` after it. `entropy`: bytes from a real RNG for client
+    masks and key (when empty a clock-seeded generator is used: fine against non-hostile peers).
+    """
+
+    protocols: list[str]
+    origins: list[str]
+    path: str
+    extra_names: list[str]
+    extra_values: list[str]
+    pmd: PmdConfig
+    max_frame: int
+    max_message: int
+    max_send_frame: int
+    handshake_timeout_ms: int
+    write_timeout_ms: int
+    close_timeout_ms: int
+    ping_interval_ms: int
+    pong_timeout_ms: int
+    entropy: list[int]
+
+    def __init__(self) -> None:
+        self.protocols = []
+        self.origins = []
+        self.path = ""
+        self.extra_names = []
+        self.extra_values = []
+        self.pmd = PmdConfig()
+        self.max_frame = 16777216
+        self.max_message = 16777216
+        self.max_send_frame = 0
+        self.handshake_timeout_ms = 10000
+        self.write_timeout_ms = 10000
+        self.close_timeout_ms = 3000
+        self.ping_interval_ms = 0
+        self.pong_timeout_ms = 10000
+        self.entropy = []
+
+    def add_header(self, name: str, value: str) -> None:
+        """Add a request header sent by a client (for example `Authorization` or `Cookie`)."""
+        self.extra_names.append(name)
+        self.extra_values.append(value)
+
+
+class WsSocket:
+    """One WebSocket connection over a tigr-net `Conn`.
+
+    State `state`: ST_HANDSHAKE, ST_OPEN, ST_CLOSING (we sent a close frame), ST_CLOSED (closing handshake
+    done or the peer's TCP end reached after it), ST_FAILED (`err` < 0 and `err_text` say why).
+    After the handshake: `protocol` (chosen subprotocol, "" if none), `compressed` (permessage-deflate in
+    use), `request` and `request_path` (server side: the upgrade request), `response_headers` (client
+    side). `ws` is the sans-IO connection (limits, counters) and `pmd` its compression codec.
+    """
+
+    conn: Conn
+    ws: WsConn
+    pmd: Pmd
+    cfg: WsConfig
+    role: int
+    state: int
+    err: int
+    err_text: str
+    protocol: str
+    compressed: bool
+    request: Request
+    request_path: str
+    response_headers: Headers
+    sess: PullSession
+    ccon: ClientConn
+    key: str
+    outq: list[int]
+    outpos: int
+    inq: list[WsEvent]
+    inpos: int
+    rbuf: list[u8]
+    wbuf: list[u8]
+    eof: bool
+    fail_after_flush: bool
+    last_rx: int
+    last_ping: int
+    ping_open: bool
+    hs_deadline: int
+    bytes_read: int
+    bytes_written: int
+
+    def __init__(self, conn: Conn, role: int, cfg: WsConfig) -> None:
+        self.conn = conn
+        self.role = role
+        self.cfg = cfg
+        self.state = ST_HANDSHAKE
+        self.err = 0
+        self.err_text = ""
+        self.protocol = ""
+        self.compressed = False
+        self.request = Request()
+        self.request_path = ""
+        self.response_headers = Headers()
+        self.sess = PullSession(Limits())
+        self.ccon = ClientConn(Limits())
+        self.key = ""
+        self.outq = []
+        self.outpos = 0
+        self.inq = []
+        self.inpos = 0
+        self.rbuf = _zeros(_CHUNK)
+        self.wbuf = _zeros(_CHUNK)
+        self.eof = False
+        self.fail_after_flush = False
+        now: int = now_ms()
+        self.last_rx = now
+        self.last_ping = now
+        self.ping_open = False
+        self.hs_deadline = deadline_after(cfg.handshake_timeout_ms)
+        self.bytes_read = 0
+        self.bytes_written = 0
+        self.pmd = Pmd(role, 1, 32, False, False)
+        if role == ROLE_CLIENT:
+            self.ws = ws_client(cfg.entropy)
+            if len(cfg.entropy) == 0:
+                self.ws.add_entropy(_clock_entropy(conn))
+        else:
+            self.ws = ws_server()
+        self.ws.max_frame = cfg.max_frame
+        self.ws.max_message = cfg.max_message
+        self.ws.max_send_frame = cfg.max_send_frame
+
+    # ---- readiness ---------------------------------------------------------
+
+    def fd(self) -> int:
+        """The socket descriptor to register with a `Poller` (-1 once closed)."""
+        return self.conn.fd
+
+    def interest(self) -> int:
+        """`READABLE`, plus `WRITABLE` while output is waiting (a failed socket only wants to write its
+        last close frame); 0 when the socket is finished."""
+        if self.state == ST_FAILED:
+            if self.pending() > 0 and not self.conn.closed:
+                return WRITABLE
+            return 0
+        if self.state == ST_CLOSED and self.pending() == 0:
+            return 0
+        if self.pending() > 0:
+            return READABLE | WRITABLE
+        return READABLE
+
+    def pending(self) -> int:
+        """Bytes queued and not yet written to the socket."""
+        return len(self.outq) - self.outpos
+
+    def is_open(self) -> bool:
+        """True while messages can still be sent and received (handshake done, no close frame sent)."""
+        return self.state == ST_OPEN
+
+    def is_finished(self) -> bool:
+        """True after the closing handshake or a failure, once nothing is left to write."""
+        return (self.state == ST_CLOSED or self.state == ST_FAILED) and self.pending() == 0
+
+    def has_event(self) -> bool:
+        return self.inpos < len(self.inq)
+
+    def next_event(self) -> WsEvent:
+        """The next received event, or one with kind EV_NONE (0) when none is queued."""
+        if self.inpos < len(self.inq):
+            ev: WsEvent = self.inq[self.inpos]
+            self.inpos += 1
+            if self.inpos >= len(self.inq):
+                self.inq = []
+                self.inpos = 0
+            return ev
+        return WsEvent(EV_NONE)
+
+    # ---- failure -----------------------------------------------------------
+
+    def _fail(self, err: int, why: str) -> None:
+        if self.state == ST_FAILED:
+            return
+        self.state = ST_FAILED
+        self.err = err
+        self.err_text = why
+
+    def _push_error(self, code: int, why: str) -> None:
+        ev: WsEvent = WsEvent(EV_ERROR)
+        ev.code = code
+        ev.reason = why
+        self.inq.append(ev)
+
+    # ---- output side -------------------------------------------------------
+
+    def _queue_bytes(self, data: list[int]) -> None:
+        if len(data) == 0:
+            return
+        if self.outpos >= len(self.outq):
+            self.outq = data[0:len(data)]
+            self.outpos = 0
+        else:
+            self.outq.extend(data)
+
+    def _drain_ws(self) -> None:
+        self._queue_bytes(self.ws.take_output())
+
+    def _load_wbuf(self) -> int:
+        n: int = len(self.outq) - self.outpos
+        if n > _CHUNK:
+            n = _CHUNK
+        i: int = 0
+        at: int = self.outpos
+        while i < n:
+            self.wbuf[i] = u8(self.outq[at + i])
+            i += 1
+        return n
+
+    def _wrote(self, n: int) -> None:
+        self.outpos += n
+        self.bytes_written += n
+        if self.outpos >= len(self.outq):
+            self.outq = []
+            self.outpos = 0
+        elif self.outpos > 1048576:
+            rest: list[int] = self.outq[self.outpos:]
+            self.outq = rest
+            self.outpos = 0
+
+    def on_writable(self) -> int:
+        """One non-blocking write of queued output: bytes written, 0 when nothing is queued or the
+        socket is full, or a negative error (the socket is then ST_FAILED)."""
+        if self.conn.closed:
+            return 0
+        if self.pending() == 0:
+            self._after_flush()
+            return 0
+        n: int = self._load_wbuf()
+        w: int = self.conn.try_write(self.wbuf, 0, n)
+        if w == -NET_E_WOULDBLOCK or w == -NET_E_INTR:
+            return 0
+        if w < 0:
+            self._write_failed(w)
+            return w
+        self._wrote(w)
+        if self.pending() == 0:
+            self._after_flush()
+        return w
+
+    def _write_failed(self, w: int) -> None:
+        self.outq = []
+        self.outpos = 0
+        if self.state != ST_FAILED:
+            self._fail(w, "write failed: " + err_name(w))
+            self._push_error(CLOSE_ABNORMAL, self.err_text)
+
+    def _after_flush(self) -> None:
+        if self.fail_after_flush:
+            self.fail_after_flush = False
+            if self.state != ST_FAILED:
+                self._fail(WS_E_HANDSHAKE, self.err_text)
+        if self.state == ST_CLOSED and self.ws.is_closed() and self.role == ROLE_SERVER and self.pending() == 0:
+            # The server ends the TCP connection first once the closing handshake is complete.
+            self._shutdown_after_close()
+
+    def _shutdown_after_close(self) -> None:
+        self.conn.shutdown_write()
+
+    def try_flush(self) -> int:
+        """Write as much queued output as the socket takes right now, without waiting: bytes still pending, or a
+        negative error."""
+        while self.pending() > 0 and self.state != ST_FAILED:
+            w: int = self.on_writable()
+            if w <= 0:
+                break
+        if self.err < 0:
+            return self.err
+        return self.pending()
+
+    def flush(self, timeout_ms: int) -> int:
+        """Blocking: write all queued output within `timeout_ms` (negative = no limit). 0, or a negative
+        error (-NET_E_TIMEOUT when the peer does not read)."""
+        if self.conn.closed:
+            return -NET_E_CLOSED
+        dl: int = deadline_after(timeout_ms)
+        while self.pending() > 0:
+            n: int = self._load_wbuf()
+            self.conn.set_write_deadline(remaining_ms(dl))
+            if dl >= 0 and remaining_ms(dl) == 0:
+                return -NET_E_TIMEOUT
+            w: int = self.conn.write(self.wbuf, 0, n)
+            if w < 0:
+                got: int = self.conn.count
+                if got > 0:
+                    self._wrote(got)
+                if w != -NET_E_TIMEOUT:
+                    self._write_failed(w)
+                return w
+            self._wrote(n)
+        self._after_flush()
+        return 0
+
+    # ---- sending messages --------------------------------------------------
+
+    def queue_message(self, binary: bool, data: list[int]) -> bool:
+        """Queue one message (compressed when permessage-deflate is on and the message is long enough).
+        False when the socket is not open or the text is not valid UTF-8."""
+        if self.state != ST_OPEN:
+            return False
+        ok: bool = False
+        if self.compressed:
+            ok = self.pmd.send_message(self.ws, binary, data)
+        else:
+            ok = self.ws.send_message(binary, data)
+        self._drain_ws()
+        return ok
+
+    def queue_text(self, text: str) -> bool:
+        """Queue a text message (see `queue_message`)."""
+        return self.queue_message(False, utf8_encode(text))
+
+    def queue_binary(self, data: list[int]) -> bool:
+        """Queue a binary message."""
+        return self.queue_message(True, data)
+
+    def queue_ping(self, data: list[int]) -> bool:
+        """Queue a ping of at most 125 bytes."""
+        if self.state != ST_OPEN:
+            return False
+        ok: bool = self.ws.send_ping(data)
+        self._drain_ws()
+        return ok
+
+    def queue_pong(self, data: list[int]) -> bool:
+        """Queue an unsolicited pong of at most 125 bytes."""
+        if self.state != ST_OPEN:
+            return False
+        ok: bool = self.ws.send_pong(data)
+        self._drain_ws()
+        return ok
+
+    def queue_close(self, code: int, reason: str) -> bool:
+        """Queue a close frame and move to ST_CLOSING. `code` 0 sends an empty close frame."""
+        if self.state != ST_OPEN:
+            return False
+        ok: bool = self.ws.send_close(code, reason)
+        self._drain_ws()
+        if ok:
+            self.state = ST_CLOSING
+        return ok
+
+    def send_message(self, binary: bool, data: list[int]) -> bool:
+        """Blocking `queue_message` followed by `flush(cfg.write_timeout_ms)`; False on refusal or I/O error."""
+        if not self.queue_message(binary, data):
+            return False
+        return self.flush(self.cfg.write_timeout_ms) == 0
+
+    def send_text(self, text: str) -> bool:
+        """Blocking send of a text message."""
+        return self.send_message(False, utf8_encode(text))
+
+    def send_binary(self, data: list[int]) -> bool:
+        """Blocking send of a binary message."""
+        return self.send_message(True, data)
+
+    def send_ping(self, data: list[int]) -> bool:
+        """Blocking send of a ping."""
+        if not self.queue_ping(data):
+            return False
+        return self.flush(self.cfg.write_timeout_ms) == 0
+
+    def send_fragment(self, binary: bool, data: list[int], fin: bool) -> bool:
+        """Blocking send of one frame of a message you fragment yourself. Fragments are never compressed."""
+        if self.state != ST_OPEN:
+            return False
+        ok: bool = self.ws.send_fragment(binary, data, fin)
+        self._drain_ws()
+        if not ok:
+            return False
+        return self.flush(self.cfg.write_timeout_ms) == 0
+
+    # ---- input side --------------------------------------------------------
+
+    def on_readable(self) -> int:
+        """One non-blocking read and everything it unlocks (handshake steps, frames, events, automatic pong
+        and close echo queued as output). Returns the bytes read, 0 when nothing was there, or a negative
+        value when the socket is finished by an error or end of stream (`err` and `err_text` are set,
+        and an EV_ERROR or EV_CLOSE event may be queued)."""
+        if self.state == ST_FAILED or self.conn.closed:
+            return -NET_E_CLOSED
+        n: int = self.conn.try_read(self.rbuf, 0, _CHUNK)
+        if n == -NET_E_WOULDBLOCK or n == -NET_E_INTR:
+            return 0
+        if n < 0:
+            self._on_read_error(n)
+            return n
+        if n == 0:
+            self._on_eof()
+            return -NET_E_EOF
+        self.bytes_read += n
+        self.last_rx = now_ms()
+        data: list[int] = [0] * n
+        i: int = 0
+        while i < n:
+            data[i] = int(self.rbuf[i])
+            i += 1
+        self._ingest(data)
+        return n
+
+    def _on_read_error(self, n: int) -> None:
+        if self.state == ST_CLOSED:
+            return
+        self._fail(n, "read failed: " + err_name(n))
+        self._push_error(CLOSE_ABNORMAL, self.err_text)
+
+    def _on_eof(self) -> None:
+        self.eof = True
+        if self.state == ST_CLOSED:
+            return
+        if self.state == ST_HANDSHAKE:
+            self._fail(WS_E_HANDSHAKE, "connection closed during the opening handshake")
+            return
+        if self.ws.is_closed():
+            self.state = ST_CLOSED
+            return
+        self._fail(WS_E_ABNORMAL, "connection closed without a closing handshake")
+        self._push_error(CLOSE_ABNORMAL, self.err_text)
+
+    def _ingest(self, data: list[int]) -> None:
+        if self.state == ST_HANDSHAKE:
+            if self.role == ROLE_SERVER:
+                self._server_step(data)
+            else:
+                self._client_step(data)
+            return
+        if self.state == ST_CLOSED or self.state == ST_FAILED:
+            return
+        self.ws.feed(data)
+        evs: list[WsEvent] = self.ws.take_events()
+        if self.compressed:
+            evs = self.pmd.decode_events(self.ws, evs)
+        i: int = 0
+        while i < len(evs):
+            ev: WsEvent = evs[i]
+            i += 1
+            if ev.kind == EV_PONG:
+                self.ping_open = False
+            self.inq.append(ev)
+            if ev.kind == EV_ERROR:
+                self.state = ST_FAILED
+                self.err = WS_E_PROTOCOL
+                self.err_text = ev.reason
+        self._drain_ws()
+        if self.state != ST_FAILED and self.ws.is_closed():
+            self.state = ST_CLOSED
+            self._after_flush()
+        elif self.state == ST_OPEN and self.ws.recv_close:
+            self.state = ST_CLOSING
+
+    # ---- keep-alive --------------------------------------------------------
+
+    def tick(self) -> int:
+        """Keep-alive and timeouts; call it regularly. Sends a ping when `cfg.ping_interval_ms` of silence
+        passed and fails the socket (`WS_E_PONG_TIMEOUT`, one EV_ERROR event) when nothing arrived
+        `cfg.pong_timeout_ms` after that. Also enforces the handshake time. Returns 0, or a negative error."""
+        now: int = now_ms()
+        if self.state == ST_HANDSHAKE:
+            if self.hs_deadline >= 0 and now >= self.hs_deadline:
+                self._fail(-NET_E_TIMEOUT, "opening handshake timed out")
+                return self.err
+            return 0
+        if self.state != ST_OPEN or self.cfg.ping_interval_ms <= 0:
+            return 0
+        if self.ping_open:
+            if now - self.last_ping >= self.cfg.pong_timeout_ms and now - self.last_rx >= self.cfg.pong_timeout_ms:
+                self._fail(WS_E_PONG_TIMEOUT, "no answer to the keep-alive ping")
+                self._push_error(CLOSE_ABNORMAL, self.err_text)
+                return self.err
+            return 0
+        if now - self.last_rx >= self.cfg.ping_interval_ms:
+            self.ws.send_ping([])
+            self._drain_ws()
+            self.ping_open = True
+            self.last_ping = now
+        return 0
+
+    # ---- blocking receive and close ---------------------------------------
+
+    def recv(self, timeout_ms: int) -> WsEvent:
+        """Blocking: the next event within `timeout_ms` (negative = wait for ever). Writes pending output
+        (pongs, close echo) while waiting. Returns an event of kind EV_NONE (0) on timeout. After the closing
+        handshake or a failure the queued events are returned first (a failure queued one EV_ERROR event),
+        then EV_NONE events."""
+        dl: int = deadline_after(timeout_ms)
+        while True:
+            if self.has_event():
+                return self.next_event()
+            if self.pending() > 0:
+                self.try_flush()
+            if self.state == ST_FAILED or self.conn.closed:
+                return WsEvent(EV_NONE)
+            if self.state == ST_CLOSED and self.pending() == 0:
+                return WsEvent(EV_NONE)
+            if self.eof:
+                return WsEvent(EV_NONE)
+            left: int = remaining_ms(dl)
+            if dl >= 0 and left == 0:
+                return WsEvent(EV_NONE)
+            slice_ms: int = left
+            if slice_ms < 0 or slice_ms > 100:
+                slice_ms = 100
+            want: int = EV_READ
+            if self.pending() > 0:
+                want = EV_READ | EV_WRITE
+            r: int = wait_fd(self.conn.fd, want, slice_ms)
+            if r < 0 and r != -NET_E_INTR:
+                self._fail(r, "wait failed: " + err_name(r))
+                self._push_error(CLOSE_ABNORMAL, self.err_text)
+                continue
+            if r > 0:
+                if (r & EV_WRITE) != 0:
+                    self.on_writable()
+                if (r & EV_READ) != 0 or (r & EV_WRITE) == 0:
+                    self.on_readable()
+            self.tick()
+
+    def recv_message(self, timeout_ms: int) -> WsEvent:
+        """Like `recv` but skips ping and pong events (pings are answered automatically)."""
+        dl: int = deadline_after(timeout_ms)
+        while True:
+            ev: WsEvent = self.recv(remaining_ms(dl))
+            if ev.kind != EV_PING and ev.kind != EV_PONG:
+                return ev
+            if dl >= 0 and remaining_ms(dl) == 0:
+                return WsEvent(EV_NONE)
+
+    def close(self, code: int, reason: str) -> int:
+        """Blocking closing handshake: send a close frame (unless one went out), wait up to
+        `cfg.close_timeout_ms` for the peer's, drop data messages meanwhile, then close the TCP connection.
+        Returns 0 when the peer answered with its close frame, else a negative code. Safe to call twice."""
+        if self.conn.closed:
+            return 0
+        if self.state == ST_OPEN:
+            self.queue_close(code, reason)
+        if self.state != ST_FAILED:
+            self.flush(self.cfg.write_timeout_ms)
+        dl: int = deadline_after(self.cfg.close_timeout_ms)
+        result: int = -NET_E_TIMEOUT
+        while self.state != ST_FAILED:
+            if self.ws.is_closed():
+                result = 0
+                break
+            left: int = remaining_ms(dl)
+            if left == 0:
+                break
+            ev: WsEvent = self.recv(left)
+            if ev.kind == EV_NONE and (self.eof or self.state == ST_FAILED):
+                break
+            if ev.kind == EV_CLOSE:
+                result = 0
+                self.flush(self.cfg.write_timeout_ms)
+                break
+        if self.state == ST_FAILED:
+            result = self.err
+        self.conn.shutdown_write()
+        self.conn.close()
+        if self.state != ST_FAILED:
+            self.state = ST_CLOSED
+        return result
+
+    def abort(self) -> None:
+        """Close the TCP connection at once, without a closing handshake."""
+        if not self.conn.closed:
+            self.conn.close()
+        if self.state != ST_FAILED and self.state != ST_CLOSED:
+            self._fail(WS_E_ABNORMAL, "aborted")
+
+    # ---- server handshake --------------------------------------------------
+
+    def _server_step(self, data: list[int]) -> None:
+        out: list[int] = self.sess.feed(data)
+        self._queue_bytes(out)
+        req: Request = self.sess.next_request()
+        if req.method == "":
+            if self.sess.closed():
+                self.err_text = "bad HTTP request"
+                self.fail_after_flush = True
+                if self.pending() == 0:
+                    self._after_flush()
+            return
+        self._server_decide(req)
+
+    def _reject(self, status: int, why: str) -> None:
+        r: Response = Response(status)
+        r.headers.add("Content-Type", "text/plain; charset=utf-8")
+        if status == 426:
+            r.headers.add("Sec-WebSocket-Version", "13")
+        if status == 405:
+            r.headers.add("Allow", "GET")
+        r.body = utf8_encode(why + "\n")
+        self._queue_bytes(self.sess.respond(r))
+        self.err_text = why
+        self.fail_after_flush = True
+        if self.pending() == 0:
+            self._after_flush()
+
+    def _server_decide(self, req: Request) -> None:
+        self.request = req
+        self.request_path = req.path()
+        hs: ServerHandshake = server_accept(req.method, req.version, req.headers.to_dict(), self.cfg.protocols)
+        if not hs.ok:
+            self._reject(hs.status, hs.error)
+            return
+        if self.cfg.path != "" and self.request_path != self.cfg.path:
+            self._reject(404, "no WebSocket endpoint at this path")
+            return
+        if len(self.cfg.origins) > 0:
+            origin: str = req.headers.get("origin")
+            if origin not in self.cfg.origins:
+                self._reject(403, "origin not allowed")
+                return
+        params: PmdParams = pmd_server_negotiate(hs.offered_extensions, self.cfg.pmd)
+        resp: Response = Response(101)
+        resp.headers.add("Upgrade", "websocket")
+        resp.headers.add("Connection", "Upgrade")
+        resp.headers.add("Sec-WebSocket-Accept", accept_key(hs.key))
+        if hs.protocol != "":
+            resp.headers.add("Sec-WebSocket-Protocol", hs.protocol)
+        if params.ok:
+            resp.headers.add("Sec-WebSocket-Extensions", params.response)
+        self._queue_bytes(self.sess.respond(resp))
+        if not self.sess.upgraded():
+            self.err_text = "the HTTP layer refused the 101 response"
+            self.fail_after_flush = True
+            return
+        self.protocol = hs.protocol
+        if params.ok:
+            self.pmd = pmd_new(ROLE_SERVER, params, self.cfg.pmd)
+            pmd_attach(self.ws, self.pmd)
+            self.compressed = True
+        self.state = ST_OPEN
+        self.last_rx = now_ms()
+        rest: list[int] = self.sess.conn.take_buffered()
+        if len(rest) > 0:
+            self._ingest(rest)
+
+    # ---- client handshake --------------------------------------------------
+
+    def _client_start(self, host: str, path: str) -> None:
+        raw: list[int] = []
+        i: int = 0
+        while i < 4:
+            raw.extend(self.ws._next_mask())
+            i += 1
+        self.key = generate_key(raw)
+        req: Request = Request("GET", path)
+        req.headers.add("Host", host)
+        req.headers.add("Upgrade", "websocket")
+        req.headers.add("Connection", "Upgrade")
+        req.headers.add("Sec-WebSocket-Key", self.key)
+        req.headers.add("Sec-WebSocket-Version", "13")
+        if len(self.cfg.protocols) > 0:
+            req.headers.add("Sec-WebSocket-Protocol", ", ".join(self.cfg.protocols))
+        offer: str = pmd_client_offer(self.cfg.pmd)
+        if offer != "":
+            req.headers.add("Sec-WebSocket-Extensions", offer)
+        j: int = 0
+        while j < len(self.cfg.extra_names):
+            req.headers.add(self.cfg.extra_names[j], self.cfg.extra_values[j])
+            j += 1
+        wire: list[int] = self.ccon.send_request(req)
+        if len(wire) == 0:
+            self._fail(WS_E_HANDSHAKE, "the HTTP layer refused the upgrade request")
+            return
+        self._queue_bytes(wire)
+
+    def _client_step(self, data: list[int]) -> None:
+        self.ccon.receive(data)
+        while True:
+            e: Event = self.ccon.poll()
+            k: int = e.kind
+            if k == EV_NEED_DATA:
+                return
+            if k == EV_INFO:
+                continue
+            if k == HTTP_EV_ERROR or k == EV_CLOSED:
+                self._fail(WS_E_HANDSHAKE, "bad handshake response: " + e.error)
+                return
+            if k == EV_HEAD:
+                self._client_decide(e.response)
+                return
+            return
+
+    def _client_decide(self, resp: Response) -> None:
+        self.response_headers = resp.headers
+        hs: ClientHandshake = client_check_upgrade(resp.status, resp.headers.to_dict(), self.key, self.cfg.protocols)
+        if not hs.ok:
+            self._fail(WS_E_HANDSHAKE, "handshake refused: status " + str(resp.status) + ": " + hs.error)
+            return
+        params: PmdParams = pmd_client_accept(hs.extensions, self.cfg.pmd)
+        if params.error != "":
+            self._fail(WS_E_HANDSHAKE, params.error)
+            return
+        self.protocol = hs.protocol
+        if params.ok:
+            self.pmd = pmd_new(ROLE_CLIENT, params, self.cfg.pmd)
+            pmd_attach(self.ws, self.pmd)
+            self.compressed = True
+        self.state = ST_OPEN
+        self.last_rx = now_ms()
+        rest: list[int] = self.ccon.take_buffered()
+        if len(rest) > 0:
+            self._ingest(rest)
+
+
+def _clock_entropy(conn: Conn) -> list[int]:
+    """Weak seed material when the caller supplies no entropy: the clock and the local port."""
+    t: int = now_ms()
+    p: int = conn.local_addr().port
+    f: int = conn.fd
+    out: list[int] = []
+    i: int = 0
+    while i < 16:
+        v: int = (t * 2654435761 + p * 40503 + f * 7919 + i * 104729) & 4294967295
+        out.append((v >> ((i % 4) * 8)) & 255)
+        i += 1
+    return out
+
+
+def ws_server_socket(conn: Conn, cfg: WsConfig) -> WsSocket:
+    """Wrap an accepted connection for serving. No I/O happens until `on_readable` (or `ws_accept`): the
+    opening handshake is done there, piece by piece, so a slow client never blocks the caller."""
+    return WsSocket(conn, ROLE_SERVER, cfg)
+
+
+def ws_client_socket(conn: Conn, host: str, path: str, cfg: WsConfig) -> WsSocket:
+    """Wrap a connected socket for a client and queue the upgrade request (`host` is the Host header,
+    `path` the request target). Drive it with `on_writable` and `on_readable` until `state` is ST_OPEN
+    or ST_FAILED, or use `ws_connect`."""
+    ws: WsSocket = WsSocket(conn, ROLE_CLIENT, cfg)
+    if path == "":
+        path = "/"
+    ws._client_start(host, path)
+    return ws
+
+
+def ws_accept(conn: Conn, cfg: WsConfig) -> WsSocket:
+    """Blocking server handshake on an accepted `Conn`. Returns a socket whose `state` is ST_OPEN, or
+    ST_FAILED (`err_text` says why; a refusal response was sent, the TCP connection is closed)."""
+    ws: WsSocket = ws_server_socket(conn, cfg)
+    _finish_handshake(ws)
+    return ws
+
+
+def _finish_handshake(ws: WsSocket) -> None:
+    while True:
+        if ws.state == ST_FAILED:
+            break
+        if ws.tick() < 0:
+            break
+        if ws.pending() > 0:
+            left: int = remaining_ms(ws.hs_deadline)
+            if ws.hs_deadline >= 0 and left == 0:
+                ws._fail(-NET_E_TIMEOUT, "opening handshake timed out")
+                break
+            if ws.flush(left) < 0:
+                break
+            continue
+        if ws.state != ST_HANDSHAKE:
+            break
+        left2: int = remaining_ms(ws.hs_deadline)
+        slice_ms: int = left2
+        if slice_ms < 0 or slice_ms > 100:
+            slice_ms = 100
+        r: int = wait_fd(ws.conn.fd, EV_READ, slice_ms)
+        if r > 0:
+            if ws.on_readable() < 0:
+                break
+    if ws.state != ST_OPEN:
+        if ws.err == 0:
+            ws._fail(WS_E_HANDSHAKE, ws.err_text)
+        ws.conn.close()
+
+
+class UrlParts:
+    """A parsed `ws://host:port/path` URL: `ok`, `secure` (wss), `host` (as written, IPv6 literals keep
+    their brackets), `port`, `path` (with query, "/" at least) and `authority` (the Host header value)."""
+
+    ok: bool
+    secure: bool
+    host: str
+    port: int
+    path: str
+    authority: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.secure = False
+        self.host = ""
+        self.port = 80
+        self.path = "/"
+        self.authority = ""
+
+
+def parse_ws_url(url: str) -> UrlParts:
+    """Split a `ws://` or `wss://` URL."""
+    u: UrlParts = UrlParts()
+    rest: str = ""
+    if url.startswith("ws://"):
+        rest = url[5:]
+    elif url.startswith("wss://"):
+        rest = url[6:]
+        u.secure = True
+        u.port = 443
+    else:
+        return u
+    cut: int = len(rest)
+    k: int = 0
+    while k < len(rest):
+        c: str = rest[k]
+        if c == "/" or c == "?" or c == "#":
+            cut = k
+            break
+        k += 1
+    auth: str = rest[0:cut]
+    tail: str = rest[cut:]
+    if tail.startswith("?"):
+        tail = "/" + tail
+    h: int = tail.find("#")
+    if h >= 0:
+        tail = tail[0:h]
+    if tail == "":
+        tail = "/"
+    if auth == "":
+        return u
+    host: str = auth
+    colon: int = -1
+    if auth.startswith("["):
+        close: int = auth.find("]")
+        if close < 0:
+            return u
+        if close + 1 < len(auth):
+            if auth[close + 1] != ":":
+                return u
+            colon = close + 1
+    else:
+        colon = auth.rfind(":")
+    if colon >= 0:
+        host = auth[0:colon]
+        digits: str = auth[colon + 1:]
+        if digits == "" or len(digits) > 5:
+            return u
+        p: int = 0
+        for ch in digits:
+            o: int = ord(ch)
+            if o < 48 or o > 57:
+                return u
+            p = p * 10 + (o - 48)
+        if p < 1 or p > 65535:
+            return u
+        u.port = p
+    if host == "":
+        return u
+    u.host = host
+    u.path = tail
+    u.authority = auth
+    u.ok = True
+    return u
+
+
+def ws_connect(url: str, cfg: WsConfig) -> WsSocket:
+    """Blocking client: dial `url` (`ws://host[:port][/path]`; `wss://` needs TLS and is refused with
+    `-NET_E_UNSUPPORTED`), run the opening handshake within `cfg.handshake_timeout_ms` and return the socket
+    (`state` ST_OPEN) or one with `state` ST_FAILED and `err` / `err_text` set."""
+    u: UrlParts = parse_ws_url(url)
+    if not u.ok:
+        bad: WsSocket = WsSocket(Conn(-1, -NET_E_BADADDR), ROLE_CLIENT, cfg)
+        bad._fail(-NET_E_BADADDR, "bad WebSocket URL")
+        return bad
+    if u.secure:
+        sec: WsSocket = WsSocket(Conn(-1, -NET_E_UNSUPPORTED), ROLE_CLIENT, cfg)
+        sec._fail(-NET_E_UNSUPPORTED, "wss:// needs TLS, which this module does not provide")
+        return sec
+    target: str = u.host
+    if target.startswith("[") is False and target.find(":") >= 0:
+        target = "[" + target + "]"
+    c: Conn = dial(target + ":" + str(u.port), cfg.handshake_timeout_ms)
+    if c.err < 0:
+        failed: WsSocket = WsSocket(c, ROLE_CLIENT, cfg)
+        failed._fail(c.err, "dial failed: " + err_name(c.err))
+        return failed
+    ws: WsSocket = ws_client_socket(c, u.authority, u.path, cfg)
+    _finish_handshake(ws)
+    return ws

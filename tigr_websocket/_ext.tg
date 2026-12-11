@@ -1,0 +1,305 @@
+"""Sec-WebSocket-Extensions header parsing and permessage-deflate negotiation (RFC 6455 9.1, RFC 7692 7).
+
+Pure string logic: no compressor is needed here. The codec that uses the negotiated parameters
+is in `permessage_deflate` (it needs tigr-deflate).
+
+Limit of this implementation: the compressor cannot shrink its LZ77 window (tigr-deflate has no
+window-bits setting), so an offer that forces `server_max_window_bits` below 15 on the server, or a
+server answer that forces `client_max_window_bits` below 15 on the client, is declined. Our decoder
+accepts every window size.
+"""
+
+
+class ExtParam:
+    """One extension parameter: `name`, and `value` when `has_value` (quotes removed)."""
+
+    name: str
+    value: str
+    has_value: bool
+
+    def __init__(self, name: str, value: str, has_value: bool) -> None:
+        self.name = name
+        self.value = value
+        self.has_value = has_value
+
+
+class ExtOffer:
+    """One extension of a Sec-WebSocket-Extensions list: lower-case `name` and its parameters in order."""
+
+    name: str
+    params: list[ExtParam]
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.params = []
+
+    def find(self, name: str) -> int:
+        """Index of the first parameter called `name`, or -1."""
+        i: int = 0
+        while i < len(self.params):
+            if self.params[i].name == name:
+                return i
+            i += 1
+        return -1
+
+    def count(self, name: str) -> int:
+        n: int = 0
+        i: int = 0
+        while i < len(self.params):
+            if self.params[i].name == name:
+                n += 1
+            i += 1
+        return n
+
+
+def _split_top(text: str, sep: str) -> list[str]:
+    """Split on `sep` outside double quotes."""
+    out: list[str] = []
+    cur: list[str] = []
+    quoted: bool = False
+    escaped: bool = False
+    for ch in text:
+        if quoted:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "\"":
+                quoted = False
+        elif ch == "\"":
+            quoted = True
+            cur.append(ch)
+        elif ch == sep:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def _unquote(v: str) -> str:
+    if len(v) >= 2 and v[0] == "\"" and v[len(v) - 1] == "\"":
+        inner: str = v[1:len(v) - 1]
+        out: list[str] = []
+        esc: bool = False
+        for ch in inner:
+            if esc:
+                out.append(ch)
+                esc = False
+            elif ch == "\\":
+                esc = True
+            else:
+                out.append(ch)
+        return "".join(out)
+    return v
+
+
+def parse_extensions(header: str) -> list[ExtOffer]:
+    """Parse a Sec-WebSocket-Extensions value (several header lines joined by commas are fine).
+    Names and parameter names are lower-cased; empty list items are skipped."""
+    out: list[ExtOffer] = []
+    for item in _split_top(header, ","):
+        parts: list[str] = _split_top(item, ";")
+        name: str = parts[0].strip().lower()
+        if name == "":
+            continue
+        offer: ExtOffer = ExtOffer(name)
+        k: int = 1
+        while k < len(parts):
+            p: str = parts[k].strip()
+            k += 1
+            if p == "":
+                continue
+            eq: int = p.find("=")
+            if eq < 0:
+                offer.params.append(ExtParam(p.lower(), "", False))
+            else:
+                offer.params.append(ExtParam(p[0:eq].strip().lower(), _unquote(p[eq + 1:].strip()), True))
+        out.append(offer)
+    return out
+
+
+def parse_window_bits(value: str) -> int:
+    """8..15 from the decimal text `value` (no sign, no leading zero, no spaces), else 0."""
+    n: int = len(value)
+    if n == 0 or n > 2:
+        return 0
+    v: int = 0
+    i: int = 0
+    while i < n:
+        c: int = ord(value[i])
+        if c < 48 or c > 57:
+            return 0
+        v = v * 10 + (c - 48)
+        i += 1
+    if n == 2 and value[0] == "0":
+        return 0
+    if v < 8 or v > 15:
+        return 0
+    return v
+
+
+class PmdConfig:
+    """What this endpoint is willing to do with permessage-deflate.
+
+    `enabled` false means the extension is neither offered nor accepted. The two
+    `*_no_context_takeover` flags ask the peer (client side: offer; server side: demand in the
+    answer) to reset the named compressor after every message. `level` is the tigr-deflate level
+    (0-9, -1 = 6) of our compressor. Messages shorter than `min_size` bytes are sent uncompressed
+    (valid: RSV1 is per message).
+    """
+
+    enabled: bool
+    server_no_context_takeover: bool
+    client_no_context_takeover: bool
+    level: int
+    min_size: int
+
+    def __init__(self) -> None:
+        self.enabled = False
+        self.server_no_context_takeover = False
+        self.client_no_context_takeover = False
+        self.level = 1
+        self.min_size = 32
+
+
+class PmdParams:
+    """Negotiated permessage-deflate parameters. `ok` is false when the extension is not in use;
+    `error` then says why a client must fail the connection (empty = simply not negotiated).
+    `response` is the Sec-WebSocket-Extensions value a server sends back."""
+
+    ok: bool
+    error: str
+    server_no_context_takeover: bool
+    client_no_context_takeover: bool
+    server_max_window_bits: int
+    client_max_window_bits: int
+    response: str
+
+    def __init__(self) -> None:
+        self.ok = False
+        self.error = ""
+        self.server_no_context_takeover = False
+        self.client_no_context_takeover = False
+        self.server_max_window_bits = 15
+        self.client_max_window_bits = 15
+        self.response = ""
+
+
+def _offer_acceptable(o: ExtOffer) -> bool:
+    """RFC 7692 7.1: a server declines an offer with an unknown or repeated parameter or a bad value;
+    this implementation also declines `server_max_window_bits` below 15 (see the module docstring)."""
+    i: int = 0
+    while i < len(o.params):
+        p: ExtParam = o.params[i]
+        if o.count(p.name) > 1:
+            return False
+        if p.name == "server_no_context_takeover" or p.name == "client_no_context_takeover":
+            if p.has_value:
+                return False
+        elif p.name == "server_max_window_bits":
+            if not p.has_value:
+                return False
+            if parse_window_bits(p.value) != 15:
+                return False
+        elif p.name == "client_max_window_bits":
+            if p.has_value and parse_window_bits(p.value) == 0:
+                return False
+        else:
+            return False
+        i += 1
+    return True
+
+
+def pmd_server_negotiate(header: str, cfg: PmdConfig) -> PmdParams:
+    """Choose among the client's offers. Returns `ok` params whose `response` is the header value to send,
+    or `ok` false when no offer is acceptable (the server then simply sends no extension)."""
+    r: PmdParams = PmdParams()
+    if not cfg.enabled:
+        return r
+    offers: list[ExtOffer] = parse_extensions(header)
+    for o in offers:
+        if o.name != "permessage-deflate":
+            continue
+        if not _offer_acceptable(o):
+            continue
+        r.ok = True
+        text: str = "permessage-deflate"
+        if o.find("server_no_context_takeover") >= 0 or cfg.server_no_context_takeover:
+            r.server_no_context_takeover = True
+            text = text + "; server_no_context_takeover"
+        if o.find("client_no_context_takeover") >= 0 or cfg.client_no_context_takeover:
+            r.client_no_context_takeover = True
+            text = text + "; client_no_context_takeover"
+        r.response = text
+        return r
+    return r
+
+
+def pmd_client_offer(cfg: PmdConfig) -> str:
+    """The Sec-WebSocket-Extensions value a client sends ("" when disabled)."""
+    if not cfg.enabled:
+        return ""
+    text: str = "permessage-deflate"
+    if cfg.client_no_context_takeover:
+        text = text + "; client_no_context_takeover"
+    if cfg.server_no_context_takeover:
+        text = text + "; server_no_context_takeover"
+    return text
+
+
+def pmd_client_accept(header: str, cfg: PmdConfig) -> PmdParams:
+    """Check the server's Sec-WebSocket-Extensions answer to `pmd_client_offer`.
+
+    An empty answer means the server declined: `ok` false with no error. An answer that names an
+    extension we did not offer, repeats a parameter, carries a bad value, or sets
+    `client_max_window_bits` (we never offered it) fails with `error` set; the caller must close.
+    """
+    r: PmdParams = PmdParams()
+    if header.strip() == "":
+        return r
+    offers: list[ExtOffer] = parse_extensions(header)
+    if len(offers) == 0:
+        return r
+    if not cfg.enabled:
+        r.error = "server selected an extension that was not requested"
+        return r
+    if len(offers) != 1 or offers[0].name != "permessage-deflate":
+        r.error = "server selected an unsupported or unrequested extension"
+        return r
+    o: ExtOffer = offers[0]
+    i: int = 0
+    while i < len(o.params):
+        p: ExtParam = o.params[i]
+        if o.count(p.name) > 1:
+            r.error = "repeated permessage-deflate parameter"
+            return r
+        if p.name == "server_no_context_takeover":
+            if p.has_value:
+                r.error = "server_no_context_takeover takes no value"
+                return r
+            r.server_no_context_takeover = True
+        elif p.name == "client_no_context_takeover":
+            if p.has_value:
+                r.error = "client_no_context_takeover takes no value"
+                return r
+            r.client_no_context_takeover = True
+        elif p.name == "server_max_window_bits":
+            bits: int = 0
+            if p.has_value:
+                bits = parse_window_bits(p.value)
+            if bits == 0:
+                r.error = "bad server_max_window_bits"
+                return r
+            r.server_max_window_bits = bits
+        elif p.name == "client_max_window_bits":
+            r.error = "server answered client_max_window_bits that was not offered"
+            return r
+        else:
+            r.error = "unknown permessage-deflate parameter"
+            return r
+        i += 1
+    r.ok = True
+    return r

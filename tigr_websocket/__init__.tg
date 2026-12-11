@@ -15,7 +15,7 @@ from ._utf8 import Utf8State, utf8_validate, utf8_encode, utf8_decode
 from ._conn import (
     WsConn, WsEvent, ws_client, ws_server,
     ROLE_CLIENT, ROLE_SERVER,
-    EV_TEXT, EV_BINARY, EV_CLOSE, EV_PING, EV_PONG, EV_ERROR,
+    EV_NONE, EV_TEXT, EV_BINARY, EV_CLOSE, EV_PING, EV_PONG, EV_ERROR,
     CLOSE_NORMAL, CLOSE_GOING_AWAY, CLOSE_PROTOCOL, CLOSE_UNSUPPORTED, CLOSE_NO_STATUS,
     CLOSE_INVALID_DATA, CLOSE_POLICY, CLOSE_TOO_BIG, CLOSE_INTERNAL,
 )

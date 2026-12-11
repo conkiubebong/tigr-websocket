@@ -1,0 +1,38 @@
+﻿# Minimal test kit: counts checks, prints failures, `finish()` exits 1 when anything failed.
+import sys
+
+class Kit:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+KIT: Kit = Kit()
+
+def check(ok: bool, name: str) -> None:
+    if ok:
+        KIT.passed += 1
+    else:
+        KIT.failed += 1
+        print("FAIL: " + name)
+
+def check_eq(got: int, want: int, name: str) -> None:
+    if got == want:
+        KIT.passed += 1
+    else:
+        KIT.failed += 1
+        print("FAIL: " + name + ": got " + str(got) + " want " + str(want))
+
+def check_str(got: str, want: str, name: str) -> None:
+    if got == want:
+        KIT.passed += 1
+    else:
+        KIT.failed += 1
+        print("FAIL: " + name + ": got '" + got + "' want '" + want + "'")
+
+def finish(suite: str) -> None:
+    print(suite + ": " + str(KIT.passed) + " passed, " + str(KIT.failed) + " failed")
+    if KIT.failed > 0:
+        sys.exit(1)

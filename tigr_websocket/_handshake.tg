@@ -61,6 +61,7 @@ class ServerHandshake:
     key: str
     protocol: str
     response: str
+    offered_extensions: str
 
     def __init__(self) -> None:
         self.ok = False
@@ -69,6 +70,7 @@ class ServerHandshake:
         self.key = ""
         self.protocol = ""
         self.response = ""
+        self.offered_extensions = ""
 
 
 def _reject(r: ServerHandshake, status: int, why: str) -> ServerHandshake:
@@ -86,12 +88,14 @@ def _reject(r: ServerHandshake, status: int, why: str) -> ServerHandshake:
     return r
 
 
-def server_accept(method: str, version: str, headers: dict[str, str], supported_protocols: list[str]) -> ServerHandshake:
+def server_accept(method: str, version: str, headers: dict[str, str], supported_protocols: list[str], extension: str = "") -> ServerHandshake:
     """Validate a client upgrade request and build the 101 response (or a 4xx rejection).
 
     `version` is the HTTP version text such as "HTTP/1.1". The first protocol the client offered
-    that is also in `supported_protocols` is selected. Origin checks and extensions (none are
-    negotiated) are the caller's policy.
+    that is also in `supported_protocols` is selected. Origin checks are the caller's policy.
+    `offered_extensions` of the result is the client's Sec-WebSocket-Extensions value; negotiate it
+    (`pmd_server_negotiate`) and pass the chosen value as `extension` to add the response header
+    (the default sends no extension).
     """
     r: ServerHandshake = ServerHandshake()
     if method != "GET":
@@ -108,6 +112,7 @@ def server_accept(method: str, version: str, headers: dict[str, str], supported_
     if len(b64_decode(key)) != 16:
         return _reject(r, 400, "Sec-WebSocket-Key must be 16 bytes in Base64")
     r.key = key
+    r.offered_extensions = header_get(headers, "sec-websocket-extensions")
     offered: list[str] = []
     for part in header_get(headers, "sec-websocket-protocol").split(","):
         if part.strip() != "":
@@ -119,6 +124,8 @@ def server_accept(method: str, version: str, headers: dict[str, str], supported_
     text: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept_key(key) + "\r\n"
     if r.protocol != "":
         text = text + "Sec-WebSocket-Protocol: " + r.protocol + "\r\n"
+    if extension != "":
+        text = text + "Sec-WebSocket-Extensions: " + extension + "\r\n"
     r.response = text + "\r\n"
     r.ok = True
     r.status = 101
@@ -143,15 +150,28 @@ class ClientHandshake:
     ok: bool
     error: str
     protocol: str
+    extensions: str
 
     def __init__(self) -> None:
         self.ok = False
         self.error = ""
         self.protocol = ""
+        self.extensions = ""
 
 
 def client_check_response(status: int, headers: dict[str, str], key: str, requested_protocols: list[str]) -> ClientHandshake:
-    """Validate the server's reply to `client_request` (RFC 6455 section 4.2.2)."""
+    """Validate the server's reply to `client_request` (RFC 6455 section 4.2.2). Any extension in the
+    reply is an error: use `client_check_upgrade` when extensions were offered."""
+    r: ClientHandshake = client_check_upgrade(status, headers, key, requested_protocols)
+    if r.ok and r.extensions != "":
+        r.ok = False
+        r.error = "server selected an extension that was not requested"
+    return r
+
+
+def client_check_upgrade(status: int, headers: dict[str, str], key: str, requested_protocols: list[str]) -> ClientHandshake:
+    """Like `client_check_response` but leaves the server's Sec-WebSocket-Extensions value in
+    `extensions` (trimmed, "" when absent) for the caller to validate (`pmd_client_accept`)."""
     r: ClientHandshake = ClientHandshake()
     if status != 101:
         r.error = "expected status 101"
@@ -165,9 +185,7 @@ def client_check_response(status: int, headers: dict[str, str], key: str, reques
     if header_get(headers, "sec-websocket-accept").strip() != accept_key(key):
         r.error = "Sec-WebSocket-Accept does not match the key"
         return r
-    if header_get(headers, "sec-websocket-extensions").strip() != "":
-        r.error = "server selected an extension that was not requested"
-        return r
+    r.extensions = header_get(headers, "sec-websocket-extensions").strip()
     proto: str = header_get(headers, "sec-websocket-protocol").strip()
     if proto != "":
         if proto not in requested_protocols:

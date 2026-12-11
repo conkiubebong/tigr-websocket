@@ -1,0 +1,202 @@
+"""permessage-deflate (RFC 7692) over a sans-IO `WsConn`. Needs tigr-deflate.
+
+Typical flow, after the opening handshake negotiated parameters with `pmd_server_negotiate` or
+`pmd_client_accept`:
+
+    pmd = pmd_new(ROLE_SERVER, params, cfg)      # cfg: PmdConfig (level, min_size)
+    pmd_attach(conn, pmd)                        # lets the connection accept RSV1
+    ...
+    conn.feed(bytes_from_peer)
+    for ev in pmd.decode_events(conn, conn.take_events()):   # compressed messages become plain
+        ...
+    pmd.send_text(conn, "hello")                 # compressed when it pays, else a plain frame
+    wire = conn.take_output()
+
+The codec itself never touches a socket. Per RFC 7692: a message is one DEFLATE stream ended by a
+sync flush, whose final `00 00 ff ff` is removed on the wire and appended again before decoding;
+`*_no_context_takeover` resets the named side after every message, otherwise the 32 KiB window
+carries over from message to message. Control frames and continuation frames never carry RSV1.
+"""
+
+from deflate import Inflater, inflater
+from deflate_encoder import Deflater, deflater, FLUSH_SYNC, FLUSH_FULL
+from ._conn import (
+    WsConn, WsEvent, ROLE_CLIENT, ROLE_SERVER, EV_TEXT, EV_BINARY, EV_ERROR,
+    CLOSE_INVALID_DATA, CLOSE_TOO_BIG,
+)
+from ._ext import PmdConfig, PmdParams
+from ._utf8 import Utf8State, utf8_decode, utf8_encode
+
+
+class Pmd:
+    """Compressor and decompressor state of one connection.
+
+    `tx_reset` / `rx_reset`: our compressor / decompressor forget their history after each message
+    (no context takeover). `level` is the compressor level, `min_size` the smallest message that is
+    compressed. Counters: `msgs_compressed`, `msgs_plain`, `bytes_in` (plain bytes given to the
+    compressor), `bytes_out` (compressed bytes produced), `msgs_decoded`.
+    """
+
+    role: int
+    level: int
+    min_size: int
+    tx_reset: bool
+    rx_reset: bool
+    enc: Deflater
+    dec: Inflater
+    enc_ready: bool
+    dec_ready: bool
+    msgs_compressed: int
+    msgs_plain: int
+    msgs_decoded: int
+    bytes_in: int
+    bytes_out: int
+
+    def __init__(self, role: int, level: int, min_size: int, tx_reset: bool, rx_reset: bool) -> None:
+        self.role = role
+        self.level = level
+        self.min_size = min_size
+        self.tx_reset = tx_reset
+        self.rx_reset = rx_reset
+        self.enc = Deflater()
+        self.dec = Inflater()
+        self.enc_ready = False
+        self.dec_ready = False
+        self.msgs_compressed = 0
+        self.msgs_plain = 0
+        self.msgs_decoded = 0
+        self.bytes_in = 0
+        self.bytes_out = 0
+
+    def compress(self, data: list[int]) -> list[int]:
+        """The wire payload of one compressed message: DEFLATE of `data` ended by a sync flush with
+        the trailing `00 00 ff ff` removed. An empty message gives `[0]`."""
+        if not self.enc_ready:
+            self.enc = deflater(self.level)
+            self.enc_ready = True
+        out: list[int] = self.enc.feed(data)
+        mode: int = FLUSH_SYNC
+        if self.tx_reset:
+            mode = FLUSH_FULL
+        tail: list[int] = self.enc.flush(mode)
+        if len(out) == 0:
+            out = tail
+        else:
+            out.extend(tail)
+        n: int = len(out)
+        if n >= 4 and out[n - 4] == 0 and out[n - 3] == 0 and out[n - 2] == 255 and out[n - 1] == 255:
+            del out[n - 4:n]
+        if len(out) == 0:
+            out = [0]
+        self.bytes_in += len(data)
+        self.bytes_out += len(out)
+        return out
+
+    def decompress(self, payload: list[int], limit: int) -> list[int]:
+        """Inflate one wire payload (the `00 00 ff ff` tail is added here). Raises ValueError for corrupt
+        data or when the output would exceed `limit` bytes; `last_error_is_limit()` tells which."""
+        if self.rx_reset or not self.dec_ready:
+            self.dec = inflater(limit)
+            self.dec_ready = True
+        else:
+            self.dec.max_output = self.dec.total_out() + limit
+        data: list[int] = payload[0:]
+        data.append(0)
+        data.append(0)
+        data.append(255)
+        data.append(255)
+        out: list[int] = self.dec.feed(data)
+        if self.dec.finished():
+            # The peer ended the DEFLATE stream with a final block: the history is gone.
+            self.dec_ready = False
+        return out
+
+    def last_error_is_limit(self) -> bool:
+        """True when the last `decompress` failure was the output limit (a decompression bomb)."""
+        return self.dec.err == 2
+
+    def decode_events(self, conn: WsConn, events: list[WsEvent]) -> list[WsEvent]:
+        """Replace every compressed message event by the plain one. A message that does not inflate
+        fails the connection (`conn.fail`: close 1007, or 1009 above `conn.max_message`); the result then
+        ends with one EV_ERROR event and later events of `events` are dropped."""
+        out: list[WsEvent] = []
+        i: int = 0
+        while i < len(events):
+            ev: WsEvent = events[i]
+            i += 1
+            if (ev.kind != EV_TEXT and ev.kind != EV_BINARY) or not ev.compressed:
+                out.append(ev)
+                continue
+            plain: list[int] = []
+            failed: bool = False
+            try:
+                plain = self.decompress(ev.data, conn.max_message)
+            except ValueError:
+                failed = True
+            if failed:
+                code: int = CLOSE_INVALID_DATA
+                why: str = "corrupt permessage-deflate message"
+                if self.last_error_is_limit():
+                    code = CLOSE_TOO_BIG
+                    why = "decompressed message exceeds the message limit"
+                conn.fail(code, why)
+                tail: list[WsEvent] = conn.take_events()
+                if len(tail) > 0:
+                    out.append(tail[len(tail) - 1])
+                return out
+            self.msgs_decoded += 1
+            fixed: WsEvent = WsEvent(ev.kind)
+            if ev.kind == EV_TEXT:
+                v: Utf8State = Utf8State()
+                if not v.feed(plain, 0, len(plain)) or not v.complete():
+                    conn.fail(CLOSE_INVALID_DATA, "text message is not valid UTF-8")
+                    tail2: list[WsEvent] = conn.take_events()
+                    if len(tail2) > 0:
+                        out.append(tail2[len(tail2) - 1])
+                    return out
+                fixed.text = utf8_decode(plain)
+            fixed.data = plain
+            out.append(fixed)
+        return out
+
+    def send_message(self, conn: WsConn, binary: bool, data: list[int]) -> bool:
+        """Send one message, compressed unless it is shorter than `min_size`. Text must be valid UTF-8.
+        Returns False when `conn` refuses (closed, fragmented send open, bad UTF-8)."""
+        if len(data) < self.min_size:
+            self.msgs_plain += 1
+            return conn.send_message(binary, data)
+        if not binary:
+            v: Utf8State = Utf8State()
+            if not v.feed(data, 0, len(data)) or not v.complete():
+                return False
+        if conn.sent_close or conn.dead or conn.send_op != 0:
+            return False
+        packed: list[int] = self.compress(data)
+        self.msgs_compressed += 1
+        return conn.send_raw_message(binary, packed, True)
+
+    def send_text(self, conn: WsConn, text: str) -> bool:
+        """`send_message` of the UTF-8 bytes of `text`."""
+        return self.send_message(conn, False, utf8_encode(text))
+
+    def send_binary(self, conn: WsConn, data: list[int]) -> bool:
+        """`send_message` of binary `data`."""
+        return self.send_message(conn, True, data)
+
+
+def pmd_new(role: int, params: PmdParams, cfg: PmdConfig) -> Pmd:
+    """Codec for `role` (ROLE_CLIENT or ROLE_SERVER) with the negotiated `params`; the compressor level
+    and `min_size` come from `cfg`. Our compressor resets per message when the peer's direction
+    parameter asks for it: a server compresses with `server_no_context_takeover`, a client with
+    `client_no_context_takeover`."""
+    tx: bool = params.server_no_context_takeover
+    rx: bool = params.client_no_context_takeover
+    if role == ROLE_CLIENT:
+        tx = params.client_no_context_takeover
+        rx = params.server_no_context_takeover
+    return Pmd(role, cfg.level, cfg.min_size, tx, rx)
+
+
+def pmd_attach(conn: WsConn, pmd: Pmd) -> None:
+    """Let `conn` accept RSV1 on data frames (the extension was negotiated)."""
+    conn.rsv1_ok = True

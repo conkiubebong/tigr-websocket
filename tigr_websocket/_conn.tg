@@ -10,6 +10,7 @@ from ._utf8 import Utf8State, utf8_decode, utf8_encode
 ROLE_CLIENT: int = 0
 ROLE_SERVER: int = 1
 
+EV_NONE: int = 0
 EV_TEXT: int = 1
 EV_BINARY: int = 2
 EV_CLOSE: int = 8
@@ -35,6 +36,10 @@ class WsEvent:
     kind EV_PING / EV_PONG: `data` is the application data.
     kind EV_CLOSE: the peer's close frame; `code` is 1005 when it carried none, `reason` its text.
     kind EV_ERROR: the connection failed; `code` is the close code sent to the peer, `reason` says why.
+
+    `compressed` is true for a message that arrived with RSV1 set (only possible after
+    `WsConn.rsv1_ok` was enabled for permessage-deflate): `data` is then the raw compressed payload and
+    `text` is empty until `permessage_deflate.Pmd.decode_events` replaces the event by the plain one.
     """
 
     kind: int
@@ -42,6 +47,7 @@ class WsEvent:
     text: str
     code: int
     reason: str
+    compressed: bool
 
     def __init__(self, kind: int) -> None:
         self.kind = kind
@@ -49,6 +55,7 @@ class WsEvent:
         self.text = ""
         self.code = 0
         self.reason = ""
+        self.compressed = False
 
 
 class WsConn:
@@ -77,9 +84,13 @@ class WsConn:
     rx1: int
     rx2: int
     rx3: int
+    rsv1_ok: bool
+    msg_comp: bool
 
     def __init__(self, role: int, entropy: list[int]) -> None:
         self.role = role
+        self.rsv1_ok = False
+        self.msg_comp = False
         self.max_frame = 16777216
         self.max_message = 67108864
         self.max_send_frame = 0
@@ -147,10 +158,13 @@ class WsConn:
         return [(w >> 24) & 255, (w >> 16) & 255, (w >> 8) & 255, w & 255]
 
     def _emit(self, fin: bool, opcode: int, payload: list[int]) -> None:
+        self._emit_rsv(fin, 0, opcode, payload)
+
+    def _emit_rsv(self, fin: bool, rsv: int, opcode: int, payload: list[int]) -> None:
         mask: list[int] = []
         if self.role == ROLE_CLIENT:
             mask = self._next_mask()
-        frame: list[int] = encode_frame(fin, 0, opcode, payload, mask)
+        frame: list[int] = encode_frame(fin, rsv, opcode, payload, mask)
         if len(self.outbuf) == 0:
             self.outbuf = frame
         else:
@@ -180,8 +194,10 @@ class WsConn:
                 self._fail(CLOSE_PROTOCOL, h.error)
                 break
             if h.rsv != 0:
-                self._fail(CLOSE_PROTOCOL, "reserved bits set without a negotiated extension")
-                break
+                # RFC 7692 6.1: RSV1 marks a compressed message on its first data frame only.
+                if h.rsv != 4 or not self.rsv1_ok or h.opcode == OP_CONTINUATION or h.opcode >= 8:
+                    self._fail(CLOSE_PROTOCOL, "reserved bits set without a negotiated extension")
+                    break
             if self.role == ROLE_SERVER and not h.masked:
                 self._fail(CLOSE_PROTOCOL, "client frame is not masked")
                 break
@@ -205,7 +221,7 @@ class WsConn:
             else:
                 payload = self.inbuf[start:start + h.length]
             self.inpos += total
-            self._on_frame(h.fin, h.opcode, payload)
+            self._on_frame(h.fin, h.opcode, payload, h.rsv == 4)
         if self.inpos > 0:
             if self.inpos >= len(self.inbuf):
                 self.inbuf = []
@@ -224,7 +240,14 @@ class WsConn:
         self.events.append(ev)
         self.dead = True
 
-    def _on_frame(self, fin: bool, opcode: int, payload: list[int]) -> None:
+    def fail(self, code: int, why: str) -> None:
+        """Fail the connection: queue a close frame with `code` (if none was sent yet), queue one
+        EV_ERROR event and refuse further input. Used by extensions that find an error above the frame
+        layer (for example a corrupt compressed message)."""
+        if not self.dead:
+            self._fail(code, why)
+
+    def _on_frame(self, fin: bool, opcode: int, payload: list[int], comp: bool) -> None:
         if opcode == OP_PING:
             ev: WsEvent = WsEvent(EV_PING)
             ev.data = payload
@@ -249,7 +272,8 @@ class WsConn:
                 self._fail(CLOSE_PROTOCOL, "new data frame while a fragmented message is open")
                 return
             self.msg_op = opcode
-        if self.msg_op == OP_TEXT:
+            self.msg_comp = comp
+        if self.msg_op == OP_TEXT and not self.msg_comp:
             if not self.msg_utf8.feed(payload, 0, len(payload)):
                 self._fail(CLOSE_INVALID_DATA, "text message is not valid UTF-8")
                 return
@@ -259,18 +283,20 @@ class WsConn:
             self.msg_data.extend(payload)
         if not fin:
             return
-        if self.msg_op == OP_TEXT and not self.msg_utf8.complete():
+        if self.msg_op == OP_TEXT and not self.msg_comp and not self.msg_utf8.complete():
             self._fail(CLOSE_INVALID_DATA, "text message ends inside a UTF-8 sequence")
             return
         done: WsEvent = WsEvent(EV_TEXT)
         if self.msg_op == OP_BINARY:
             done = WsEvent(EV_BINARY)
-        else:
+        elif not self.msg_comp:
             done.text = utf8_decode(self.msg_data)
+        done.compressed = self.msg_comp
         done.data = self.msg_data
         self.events.append(done)
         self.msg_data = []
         self.msg_op = 0
+        self.msg_comp = False
         self.msg_utf8 = Utf8State()
 
     def _on_close(self, payload: list[int]) -> None:
@@ -339,20 +365,41 @@ class WsConn:
             v: Utf8State = Utf8State()
             if not v.feed(data, 0, len(data)) or not v.complete():
                 return False
+        self._send_frames(op, data, 0)
+        return True
+
+    def send_raw_message(self, binary: bool, data: list[int], rsv1: bool) -> bool:
+        """Send `data` as one message without any text check, with RSV1 set on its first frame when
+        `rsv1` (a permessage-deflate payload). Split by `max_send_frame` like `send_message`. Refused
+        while a fragmented send is open, after close or failure, or when `rsv1` is used and `rsv1_ok` is off."""
+        if not self._can_send_data() or self.send_op != 0:
+            return False
+        if rsv1 and not self.rsv1_ok:
+            return False
+        op: int = OP_TEXT
+        if binary:
+            op = OP_BINARY
+        rsv: int = 0
+        if rsv1:
+            rsv = 4
+        self._send_frames(op, data, rsv)
+        return True
+
+    def _send_frames(self, op: int, data: list[int], rsv: int) -> None:
         size: int = self.max_send_frame
         if size <= 0 or len(data) <= size:
-            self._emit(True, op, data)
-            return True
+            self._emit_rsv(True, rsv, op, data)
+            return
         at: int = 0
         n: int = len(data)
         while at < n:
             stop: int = at + size
             if stop > n:
                 stop = n
-            self._emit(stop >= n, op, data[at:stop])
+            self._emit_rsv(stop >= n, rsv, op, data[at:stop])
             op = OP_CONTINUATION
+            rsv = 0
             at = stop
-        return True
 
     def send_fragment(self, binary: bool, data: list[int], fin: bool) -> bool:
         """Send one frame of a message built by the caller; `binary` only matters for the first one."""

@@ -1,0 +1,379 @@
+# Loopback tests of the socket adapter: a Tigr server and a Tigr client in one process, both driven by
+# the poll-friendly calls (on_readable / on_writable) over real TCP sockets on ports the system picks.
+# Native build only:
+#   daomai build tests/test_net.tg --path . --path <tigr-net> --path <tigr-http> --path <tigr-deflate> ... -o test_net.exe
+# Linux: add --target=linux and a tigr_net_sys.tg that selects tigr_net.linux.sys (see tests/run_tests.ps1).
+from testkit import check, check_eq, check_str, finish
+from tigr_net import Conn, Listener, Poller, dial, listen, now_ms, wait_fd, READABLE, WRITABLE, EV_READ, EV_WRITE
+from tigr_websocket import WsEvent, EV_NONE, EV_TEXT, EV_BINARY, EV_CLOSE, EV_PING, EV_PONG, EV_ERROR, utf8_encode
+from tigr_websocket.netio import (
+    WsSocket, WsConfig, UrlParts, ws_server_socket, ws_client_socket, ws_accept, ws_connect, parse_ws_url,
+    ST_HANDSHAKE, ST_OPEN, ST_CLOSING, ST_CLOSED, ST_FAILED,
+)
+
+
+def pattern(n: int, seed: int) -> list[int]:
+    out: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        out[i] = (i * 31 + seed + (i >> 8)) & 255
+        i += 1
+    return out
+
+
+def text_of(n: int) -> str:
+    parts: list[str] = []
+    i: int = 0
+    while i < n:
+        parts.append("line " + str(i) + " of the text é中文 and a fairly repetitive tail tail tail\n")
+        i += 1
+    return "".join(parts)
+
+
+class Pair:
+    ln: Listener
+    srv: WsSocket
+    cli: WsSocket
+    port: int
+
+    def __init__(self, ln: Listener, srv: WsSocket, cli: WsSocket, port: int) -> None:
+        self.ln = ln
+        self.srv = srv
+        self.cli = cli
+        self.port = port
+
+
+def pump_one(a: WsSocket, b: WsSocket) -> None:
+    """One round of non-blocking I/O for two sockets in this process."""
+    p: Poller = Poller()
+    ia: int = a.interest()
+    ib: int = b.interest()
+    if not a.conn.closed and ia != 0:
+        p.add(a.conn.fd, 1, ia)
+    if not b.conn.closed and ib != 0:
+        p.add(b.conn.fd, 2, ib)
+    if p.count() == 0:
+        return
+    n: int = p.wait(20)
+    i: int = 0
+    while i < n:
+        tok: int = p.token(i)
+        ev: int = p.events(i)
+        w: WsSocket = a
+        if tok == 2:
+            w = b
+        if (ev & EV_WRITE) != 0:
+            w.on_writable()
+        if (ev & EV_READ) != 0:
+            w.on_readable()
+        i += 1
+    a.tick()
+    b.tick()
+
+
+def echo_all(s: WsSocket, got: list[WsEvent]) -> None:
+    while s.has_event():
+        ev: WsEvent = s.next_event()
+        got.append(ev)
+        if ev.kind == EV_TEXT:
+            s.queue_text(ev.text)
+        elif ev.kind == EV_BINARY:
+            s.queue_binary(ev.data)
+
+
+def open_pair(sc: WsConfig, cc: WsConfig, path: str) -> Pair:
+    ln: Listener = listen("127.0.0.1:0", 8)
+    port: int = ln.addr().port
+    c: Conn = dial("127.0.0.1:" + str(port), 3000)
+    s: Conn = ln.accept()
+    srv: WsSocket = ws_server_socket(s, sc)
+    cli: WsSocket = ws_client_socket(c, "127.0.0.1:" + str(port), path, cc)
+    t0: int = now_ms()
+    while (srv.state == ST_HANDSHAKE or cli.state == ST_HANDSHAKE) and now_ms() - t0 < 5000:
+        pump_one(srv, cli)
+    return Pair(ln, srv, cli, port)
+
+
+def finish_pair(p: Pair) -> None:
+    p.srv.abort()
+    p.cli.abort()
+    p.ln.close()
+
+
+def same(a: list[int], b: list[int]) -> bool:
+    if len(a) != len(b):
+        return False
+    i: int = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+
+def scenario(label: str, sc: WsConfig, cc: WsConfig, want_compressed: bool) -> None:
+    pr: Pair = open_pair(sc, cc, "/chat")
+    srv: WsSocket = pr.srv
+    cli: WsSocket = pr.cli
+    check_eq(srv.state, ST_OPEN, label + ": server open")
+    check_eq(cli.state, ST_OPEN, label + ": client open")
+    check(srv.compressed == want_compressed and cli.compressed == want_compressed, label + ": compression negotiated as expected")
+    check_str(srv.request_path, "/chat", label + ": server saw the path")
+
+    big: list[int] = pattern(1048576, 7)
+    txt: str = text_of(2000)
+    check(cli.queue_text("hello"), label + ": queue hello")
+    check(cli.queue_binary(big), label + ": queue 1 MiB binary")
+    check(cli.queue_text(txt), label + ": queue large text")
+    check(cli.queue_binary([]), label + ": queue empty binary")
+    check(cli.queue_text(""), label + ": queue empty text")
+
+    srv_got: list[WsEvent] = []
+    cli_got: list[WsEvent] = []
+    t0: int = now_ms()
+    while len(cli_got) < 5 and now_ms() - t0 < 30000:
+        pump_one(srv, cli)
+        echo_all(srv, srv_got)
+        while cli.has_event():
+            cli_got.append(cli.next_event())
+    check_eq(len(srv_got), 5, label + ": server received 5 messages")
+    check_eq(len(cli_got), 5, label + ": client received 5 echoes")
+    if len(cli_got) == 5:
+        check(cli_got[0].kind == EV_TEXT and cli_got[0].text == "hello", label + ": echo hello")
+        check(cli_got[1].kind == EV_BINARY and same(cli_got[1].data, big), label + ": echo 1 MiB binary identical")
+        check(cli_got[2].kind == EV_TEXT and cli_got[2].text == txt, label + ": echo large text identical")
+        check(cli_got[3].kind == EV_BINARY and len(cli_got[3].data) == 0, label + ": echo empty binary")
+        check(cli_got[4].kind == EV_TEXT and cli_got[4].text == "", label + ": echo empty text")
+
+    # ping / pong with a payload
+    check(cli.queue_ping([1, 2, 3]), label + ": queue ping")
+    t1: int = now_ms()
+    seen_pong: bool = False
+    while not seen_pong and now_ms() - t1 < 3000:
+        pump_one(srv, cli)
+        echo_all(srv, srv_got)
+        while cli.has_event():
+            e: WsEvent = cli.next_event()
+            if e.kind == EV_PONG and e.data == [1, 2, 3]:
+                seen_pong = True
+    check(seen_pong, label + ": pong carries the ping payload")
+
+    # fragmented send by hand with a ping in between
+    check(cli.send_fragment(False, utf8_encode("frag"), False), label + ": fragment 1")
+    check(cli.queue_ping([9]), label + ": ping between fragments")
+    check(cli.send_fragment(False, utf8_encode("ment"), True), label + ": fragment 2")
+    t2: int = now_ms()
+    frag_text: str = ""
+    while frag_text == "" and now_ms() - t2 < 3000:
+        pump_one(srv, cli)
+        echo_all(srv, srv_got)
+        while cli.has_event():
+            e2: WsEvent = cli.next_event()
+            if e2.kind == EV_TEXT:
+                frag_text = e2.text
+    check_str(frag_text, "fragment", label + ": fragments joined, echo back")
+
+    # closing handshake
+    check(cli.queue_close(1000, "bye"), label + ": queue close")
+    t3: int = now_ms()
+    scl: int = 0
+    ccl: int = 0
+    while (not srv.is_finished() or not cli.is_finished()) and now_ms() - t3 < 3000:
+        pump_one(srv, cli)
+        while srv.has_event():
+            e3: WsEvent = srv.next_event()
+            if e3.kind == EV_CLOSE and e3.code == 1000 and e3.reason == "bye":
+                scl += 1
+        while cli.has_event():
+            e4: WsEvent = cli.next_event()
+            if e4.kind == EV_CLOSE and e4.code == 1000:
+                ccl += 1
+    check_eq(scl, 1, label + ": server got the close frame")
+    check_eq(ccl, 1, label + ": client got the close echo")
+    check_eq(srv.state, ST_CLOSED, label + ": server closed")
+    check_eq(cli.state, ST_CLOSED, label + ": client closed")
+    finish_pair(pr)
+
+
+def plain_cfg() -> WsConfig:
+    return WsConfig()
+
+
+def deflate_cfg(level: int) -> WsConfig:
+    c: WsConfig = WsConfig()
+    c.pmd.enabled = True
+    c.pmd.level = level
+    return c
+
+
+print("== url parsing")
+u: UrlParts = parse_ws_url("ws://127.0.0.1:8080/a/b?x=1#f")
+check(u.ok and u.host == "127.0.0.1" and u.port == 8080 and u.path == "/a/b?x=1" and u.authority == "127.0.0.1:8080", "ws url with port, path, query")
+u = parse_ws_url("ws://example.org")
+check(u.ok and u.host == "example.org" and u.port == 80 and u.path == "/", "ws url without port and path")
+u = parse_ws_url("wss://example.org/x")
+check(u.ok and u.secure and u.port == 443, "wss url")
+u = parse_ws_url("ws://[::1]:9/p")
+check(u.ok and u.host == "[::1]" and u.port == 9 and u.path == "/p", "ipv6 literal")
+check(not parse_ws_url("http://x/").ok, "http scheme refused")
+check(not parse_ws_url("ws://").ok, "empty host refused")
+check(not parse_ws_url("ws://h:99999/").ok, "bad port refused")
+u = parse_ws_url("ws://h?q=1")
+check(u.ok and u.path == "/?q=1", "query without path")
+
+print("== plain loopback")
+scenario("plain", plain_cfg(), plain_cfg(), False)
+
+print("== permessage-deflate loopback")
+scenario("deflate", deflate_cfg(1), deflate_cfg(6), True)
+
+sc_nt: WsConfig = deflate_cfg(3)
+sc_nt.pmd.server_no_context_takeover = True
+sc_nt.pmd.client_no_context_takeover = True
+scenario("deflate no takeover", sc_nt, deflate_cfg(1), True)
+
+cc_only: WsConfig = deflate_cfg(1)
+scenario("client offers only", plain_cfg(), cc_only, False)
+scenario("server enabled only", deflate_cfg(1), plain_cfg(), False)
+
+print("== subprotocol, origin, path")
+sp: WsConfig = WsConfig()
+sp.protocols = ["chat", "superchat"]
+cp: WsConfig = WsConfig()
+cp.protocols = ["video", "superchat", "chat"]
+pr2: Pair = open_pair(sp, cp, "/x")
+check(pr2.srv.state == ST_OPEN and pr2.cli.state == ST_OPEN, "subprotocol: both open")
+check_str(pr2.cli.protocol, "superchat", "client's first preference that the server supports")
+check_str(pr2.srv.protocol, "superchat", "server selected the same")
+finish_pair(pr2)
+
+so: WsConfig = WsConfig()
+so.origins = ["https://good.example"]
+co: WsConfig = WsConfig()
+co.add_header("Origin", "https://evil.example")
+pr3: Pair = open_pair(so, co, "/")
+check_eq(pr3.srv.state, ST_FAILED, "origin: server refuses")
+check_eq(pr3.cli.state, ST_FAILED, "origin: client sees the refusal")
+check(pr3.cli.err_text.find("403") >= 0, "origin: client error mentions 403: " + pr3.cli.err_text)
+finish_pair(pr3)
+co2: WsConfig = WsConfig()
+co2.add_header("Origin", "https://good.example")
+pr3b: Pair = open_pair(so, co2, "/")
+check_eq(pr3b.srv.state, ST_OPEN, "origin: allowed origin passes")
+finish_pair(pr3b)
+
+sh: WsConfig = WsConfig()
+sh.path = "/ws"
+pr4: Pair = open_pair(sh, WsConfig(), "/other")
+check_eq(pr4.cli.state, ST_FAILED, "path: wrong path refused")
+check(pr4.cli.err_text.find("404") >= 0, "path: 404 reported: " + pr4.cli.err_text)
+finish_pair(pr4)
+pr4b: Pair = open_pair(sh, WsConfig(), "/ws?token=1")
+check_eq(pr4b.cli.state, ST_OPEN, "path: right path with query opens")
+finish_pair(pr4b)
+
+print("== message limit")
+sl: WsConfig = WsConfig()
+sl.max_message = 1000
+pr5: Pair = open_pair(sl, WsConfig(), "/")
+check(pr5.cli.queue_binary(pattern(5000, 1)), "limit: client queues 5000 bytes")
+t5: int = now_ms()
+saw_err: bool = False
+cli_close: int = 0
+while now_ms() - t5 < 3000 and not (saw_err and cli_close != 0):
+    pump_one(pr5.srv, pr5.cli)
+    while pr5.srv.has_event():
+        e5: WsEvent = pr5.srv.next_event()
+        if e5.kind == EV_ERROR and e5.code == 1009:
+            saw_err = True
+    while pr5.cli.has_event():
+        e6: WsEvent = pr5.cli.next_event()
+        if e6.kind == EV_CLOSE:
+            cli_close = e6.code
+check(saw_err, "limit: server reports 1009")
+check_eq(cli_close, 1009, "limit: client receives close 1009")
+finish_pair(pr5)
+
+print("== decompression bomb")
+sb: WsConfig = deflate_cfg(1)
+sb.max_message = 100000
+pr6: Pair = open_pair(sb, deflate_cfg(6), "/")
+zeros_msg: list[int] = [0] * 3000000
+check(pr6.cli.queue_binary(zeros_msg), "bomb: client queues 3 MB of zeros (compresses to about 3 KB)")
+t6: int = now_ms()
+bomb_err: bool = False
+bomb_close: int = 0
+while now_ms() - t6 < 10000 and not (bomb_err and bomb_close != 0):
+    pump_one(pr6.srv, pr6.cli)
+    while pr6.srv.has_event():
+        e7: WsEvent = pr6.srv.next_event()
+        if e7.kind == EV_ERROR and e7.code == 1009:
+            bomb_err = True
+    while pr6.cli.has_event():
+        e8: WsEvent = pr6.cli.next_event()
+        if e8.kind == EV_CLOSE:
+            bomb_close = e8.code
+check(bomb_err, "bomb: server fails with 1009 instead of inflating 3 MB")
+check_eq(bomb_close, 1009, "bomb: client receives close 1009")
+finish_pair(pr6)
+
+print("== blocking helpers, one thread: accept and connect in turn")
+lnb: Listener = listen("127.0.0.1:0", 4)
+portb: int = lnb.addr().port
+# ws_connect blocks until the handshake is answered, so let a poll-driven server socket answer from
+# inside a second loop: connect first at the TCP level, then run the blocking client handshake against
+# an already queued server reply is not possible in one thread; use the poll API for the server half.
+cb: Conn = dial("127.0.0.1:" + str(portb), 3000)
+sb2: Conn = lnb.accept()
+srv_b: WsSocket = ws_server_socket(sb2, WsConfig())
+cli_b: WsSocket = ws_client_socket(cb, "127.0.0.1:" + str(portb), "/", WsConfig())
+t7: int = now_ms()
+while cli_b.state == ST_HANDSHAKE and now_ms() - t7 < 3000:
+    pump_one(srv_b, cli_b)
+check_eq(cli_b.state, ST_OPEN, "blocking: client open")
+# recv with a timeout and nothing to read
+t8: int = now_ms()
+none: WsEvent = cli_b.recv(80)
+check_eq(none.kind, EV_NONE, "blocking: recv times out with EV_NONE")
+check(now_ms() - t8 >= 60, "blocking: recv waited")
+# send blocking, receive in poll mode
+check(cli_b.send_text("via blocking send"), "blocking: send_text")
+t9: int = now_ms()
+got_b: str = ""
+while got_b == "" and now_ms() - t9 < 3000:
+    pump_one(srv_b, cli_b)
+    while srv_b.has_event():
+        eb: WsEvent = srv_b.next_event()
+        if eb.kind == EV_TEXT:
+            got_b = eb.text
+check_str(got_b, "via blocking send", "blocking: server received it")
+# keep-alive: ping interval and no answer => the client fails
+cli_b.cfg.ping_interval_ms = 30
+cli_b.cfg.pong_timeout_ms = 60
+srv_b.ws.auto_pong = False
+t10: int = now_ms()
+while cli_b.state == ST_OPEN and now_ms() - t10 < 2000:
+    pump_one(srv_b, cli_b)
+check_eq(cli_b.state, ST_FAILED, "keepalive: dead peer detected")
+check(cli_b.err_text.find("keep-alive") >= 0, "keepalive: reason " + cli_b.err_text)
+cli_b.abort()
+srv_b.abort()
+lnb.close()
+
+print("== peer vanishes")
+pr7: Pair = open_pair(WsConfig(), WsConfig(), "/")
+pr7.srv.conn.close()
+t11: int = now_ms()
+vanished: bool = False
+while now_ms() - t11 < 3000 and not vanished:
+    pump_one(pr7.srv, pr7.cli)
+    while pr7.cli.has_event():
+        e9: WsEvent = pr7.cli.next_event()
+        if e9.kind == EV_ERROR and e9.code == 1006:
+            vanished = True
+check(vanished, "abnormal close reports 1006")
+check_eq(pr7.cli.state, ST_FAILED, "client failed after the abrupt end")
+pr7.cli.abort()
+pr7.ln.close()
+
+finish("test_net")
