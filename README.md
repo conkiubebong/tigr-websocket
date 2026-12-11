@@ -106,4 +106,4 @@ v0.2.0 removes none of the v0.1 names. Behavior changes: `parse_frame` and `seri
 
 ## Origin
 
-Implemented from RFC 6455, with `tungstenite` (Rust, MIT OR Apache-2.0, 0.30.0, https://github.com/snapview/tungstenite-rs) and `gorilla/websocket` (Go, BSD-2-Clause, 1.5.3, https://github.com/gorilla/websocket) used as behavior references and to produce golden vectors; no source code was copied. Their license texts are in `LICENSE-UPSTREAM`. `coder/websocket` informed the limit and close-handshake design. Module license: MIT (`LICENSE`).
+Implemented from RFC 6455, with `tungstenite` (Rust, MIT OR Apache-2.0, 0.30.0, https://github.com/snapview/tungstenite-rs) and `gorilla/websocket` (Go, BSD-2-Clause, 1.5.3, https://github.com/gorilla/websocket) used as behavior references and to produce golden vectors; no source code was copied. Their license texts are in `LICENSE-UPSTREAM`. Module license: MIT (`LICENSE`).
