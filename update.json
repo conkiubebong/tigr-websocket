@@ -1,6 +1,6 @@
 {
   "name": "tigr-websocket",
-  "description": "Bounded WebSocket frame codec implemented in pure Tigr.",
+  "description": "WebSocket (RFC 6455) and permessage-deflate (RFC 7692) for Tigr: sans-IO frame codec and connection state machine, compression codec, and a client and server socket adapter on tigr-net with the HTTP upgrade by tigr-http.",
   "latest": "v0.2.0",
   "versions": {
     "v0.1.5": {

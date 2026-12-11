@@ -327,7 +327,7 @@ func main() {
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
-	addr := fs.String("addr", "127.0.0.1:9001", "listen address")
+	addr := fs.String("addr", "127.0.0.1:9001", "listen address (golden-pmd: output file)")
 	url := fs.String("url", "", "server url")
 	compress := fs.Bool("compress", false, "enable permessage-deflate")
 	expect := fs.String("expect-compressed", "", "true or false: what the Tigr server must report")
@@ -337,6 +337,8 @@ func main() {
 	switch os.Args[1] {
 	case "server":
 		serve(*addr, *compress, int64(*limit))
+	case "golden-pmd":
+		goldenPMD(*addr)
 	case "client":
 		runClient(*url, *compress, *expect, *group, *limit)
 		fmt.Printf("DONE passed=%d failed=%d\n", passed, failed)

@@ -35,6 +35,8 @@ def header_get(headers: dict[str, str], name: str) -> str:
 
 
 def header_has(headers: dict[str, str], name: str) -> bool:
+    """True when the header 
+ame is present (case-insensitive)."""
     want: str = name.lower()
     for k in headers:
         if k.lower() == want:
@@ -45,7 +47,8 @@ def header_has(headers: dict[str, str], name: str) -> bool:
 def header_tokens(value: str) -> list[str]:
     """Split a comma separated header value into trimmed lowercase tokens (parameters kept)."""
     out: list[str] = []
-    for part in value.split(","):
+    pieces: list[str] = value.split(",")
+    for part in pieces:
         t: str = part.strip().lower()
         if t != "":
             out.append(t)
@@ -73,7 +76,7 @@ class ServerHandshake:
         self.offered_extensions = ""
 
 
-def _reject(r: ServerHandshake, status: int, why: str) -> ServerHandshake:
+def _reject(r: ServerHandshake, status: int, why: str) -> None:
     r.status = status
     r.error = why
     reason: str = "Bad Request"
@@ -85,7 +88,6 @@ def _reject(r: ServerHandshake, status: int, why: str) -> ServerHandshake:
         reason = "Method Not Allowed"
         extra = "Allow: GET\r\n"
     r.response = "HTTP/1.1 " + str(status) + " " + reason + "\r\n" + extra + "Content-Length: " + str(len(why)) + "\r\nConnection: close\r\n\r\n" + why
-    return r
 
 
 def server_accept(method: str, version: str, headers: dict[str, str], supported_protocols: list[str], extension: str = "") -> ServerHandshake:
@@ -99,22 +101,29 @@ def server_accept(method: str, version: str, headers: dict[str, str], supported_
     """
     r: ServerHandshake = ServerHandshake()
     if method != "GET":
-        return _reject(r, 405, "WebSocket upgrade requires GET")
+        _reject(r, 405, "WebSocket upgrade requires GET")
+        return r
     if version != "HTTP/1.1":
-        return _reject(r, 400, "WebSocket upgrade requires HTTP/1.1 or later")
+        _reject(r, 400, "WebSocket upgrade requires HTTP/1.1 or later")
+        return r
     if "websocket" not in header_tokens(header_get(headers, "upgrade")):
-        return _reject(r, 400, "missing Upgrade: websocket")
+        _reject(r, 400, "missing Upgrade: websocket")
+        return r
     if "upgrade" not in header_tokens(header_get(headers, "connection")):
-        return _reject(r, 400, "missing Connection: Upgrade")
+        _reject(r, 400, "missing Connection: Upgrade")
+        return r
     if header_get(headers, "sec-websocket-version").strip() != "13":
-        return _reject(r, 426, "unsupported WebSocket version")
+        _reject(r, 426, "unsupported WebSocket version")
+        return r
     key: str = header_get(headers, "sec-websocket-key").strip()
     if len(b64_decode(key)) != 16:
-        return _reject(r, 400, "Sec-WebSocket-Key must be 16 bytes in Base64")
+        _reject(r, 400, "Sec-WebSocket-Key must be 16 bytes in Base64")
+        return r
     r.key = key
     r.offered_extensions = header_get(headers, "sec-websocket-extensions")
     offered: list[str] = []
-    for part in header_get(headers, "sec-websocket-protocol").split(","):
+    protocol_parts: list[str] = header_get(headers, "sec-websocket-protocol").split(",")
+    for part in protocol_parts:
         if part.strip() != "":
             offered.append(part.strip())
     for p in offered:

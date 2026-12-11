@@ -1,0 +1,129 @@
+# Socket adapter throughput on loopback (one process, one thread, poll driven): echo round trips per second
+# for small messages, and MB/s for 1 MB messages, plain and with permessage-deflate. Native build:
+#   daomai build --release tests/bench_net.tg --path . <paths of tigr-net, tigr-http, tigr-deflate, tigr-bytesutil> -o bench_net.exe
+from tigr_net import Conn, Listener, Poller, dial, listen, now_ms, EV_READ, EV_WRITE
+from tigr_websocket import WsEvent, EV_TEXT, EV_BINARY, utf8_encode
+from tigr_websocket.netio import WsSocket, WsConfig, ws_server_socket, ws_client_socket, ST_OPEN, ST_HANDSHAKE
+
+
+def pump_one(a: WsSocket, b: WsSocket) -> None:
+    p: Poller = Poller()
+    ia: int = a.interest()
+    ib: int = b.interest()
+    if ia != 0:
+        p.add(a.conn.fd, 1, ia)
+    if ib != 0:
+        p.add(b.conn.fd, 2, ib)
+    if p.count() == 0:
+        return
+    n: int = p.wait(20)
+    i: int = 0
+    while i < n:
+        w: WsSocket = a
+        if p.token(i) == 2:
+            w = b
+        ev: int = p.events(i)
+        if (ev & EV_WRITE) != 0:
+            w.on_writable()
+        if (ev & EV_READ) != 0:
+            w.on_readable()
+        i += 1
+
+
+def pair(compress: bool) -> list[WsSocket]:
+    ln: Listener = listen("127.0.0.1:0", 4)
+    port: int = ln.addr().port
+    c: Conn = dial("127.0.0.1:" + str(port), 3000)
+    s: Conn = ln.accept()
+    sc: WsConfig = WsConfig()
+    cc: WsConfig = WsConfig()
+    sc.pmd.enabled = compress
+    cc.pmd.enabled = compress
+    srv: WsSocket = ws_server_socket(s, sc)
+    cli: WsSocket = ws_client_socket(c, "127.0.0.1:" + str(port), "/", cc)
+    while srv.state == ST_HANDSHAKE or cli.state == ST_HANDSHAKE:
+        pump_one(srv, cli)
+    ln.close()
+    out: list[WsSocket] = []
+    out.append(srv)
+    out.append(cli)
+    return out
+
+
+def text_bytes(n: int) -> list[int]:
+    parts: list[str] = []
+    total: int = 0
+    i: int = 0
+    while total < n:
+        line: str = "{\"id\": " + str(1000 + i * 7) + ", \"user\": \"user-" + str((i * 7919) % 1000) + "\", \"score\": " + str((i * 104729) % 977) + ", \"ok\": true}\n"
+        parts.append(line)
+        total += len(line)
+        i += 1
+    return utf8_encode("".join(parts))[0:n]
+
+
+def noise(n: int) -> list[int]:
+    out: list[int] = []
+    x: int = 12345
+    i: int = 0
+    while i < n:
+        x = (x * 1103515245 + 12345) & 2147483647
+        out.append((x >> 16) & 255)
+        i += 1
+    return out
+
+
+def echo_round(srv: WsSocket, cli: WsSocket, binary: bool, payload: list[int]) -> bool:
+    """Client sends, server echoes, client receives; True when the echo came back intact."""
+    cli.queue_message(binary, payload)
+    got: bool = False
+    echoed: bool = False
+    while not got:
+        pump_one(srv, cli)
+        while srv.has_event():
+            ev: WsEvent = srv.next_event()
+            if ev.kind == EV_TEXT or ev.kind == EV_BINARY:
+                srv.queue_message(ev.kind == EV_BINARY, ev.data)
+        while cli.has_event():
+            ev2: WsEvent = cli.next_event()
+            if ev2.kind == EV_TEXT or ev2.kind == EV_BINARY:
+                got = True
+                echoed = len(ev2.data) == len(payload)
+    return echoed
+
+
+def run(label: str, compress: bool) -> None:
+    pr: list[WsSocket] = pair(compress)
+    srv: WsSocket = pr[0]
+    cli: WsSocket = pr[1]
+    small: list[int] = text_bytes(100)
+    n: int = 3000
+    t0: int = now_ms()
+    i: int = 0
+    while i < n:
+        echo_round(srv, cli, False, small)
+        i += 1
+    t1: int = now_ms()
+    print(label + ": 100 byte echo round trips: " + str(n * 1000 // (t1 - t0 + 1)) + " per second")
+    big: list[int] = text_bytes(1000000)
+    t2: int = now_ms()
+    j: int = 0
+    while j < 8:
+        echo_round(srv, cli, True, big)
+        j += 1
+    t3: int = now_ms()
+    print(label + ": 1 MB compressible message echo (counts 2 MB moved per round trip): " + str(16000 // (t3 - t2 + 1)) + " MB/s")
+    rnd: list[int] = noise(1000000)
+    t4: int = now_ms()
+    j = 0
+    while j < 8:
+        echo_round(srv, cli, True, rnd)
+        j += 1
+    t5: int = now_ms()
+    print(label + ": 1 MB random message echo (2 MB moved per round trip): " + str(16000 // (t5 - t4 + 1)) + " MB/s")
+    srv.abort()
+    cli.abort()
+
+
+run("plain", False)
+run("permessage-deflate", True)

@@ -22,7 +22,11 @@ from ._conn import (
 from ._sha1 import sha1, b64_encode, b64_decode
 from ._handshake import (
     WS_GUID, accept_key, generate_key, header_get, header_tokens,
-    ServerHandshake, ClientHandshake, server_accept, client_request, client_check_response,
+    ServerHandshake, ClientHandshake, server_accept, client_request, client_check_response, client_check_upgrade,
+)
+from ._ext import (
+    ExtParam, ExtOffer, PmdConfig, PmdParams, parse_extensions, parse_window_bits,
+    pmd_server_negotiate, pmd_client_offer, pmd_client_accept,
 )
 from ._legacy import (
     WsFrame, WsSession, parse_frame, serialize_frame, websocket_accept_key,

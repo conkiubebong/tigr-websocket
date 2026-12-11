@@ -4,6 +4,7 @@
 //   ws-oracle-rust tung-client URL [GROUP] [LIMIT]
 //   ws-oracle-rust yawc-server ADDR compress|plain takeover|none [LIMIT]
 //   ws-oracle-rust yawc-client URL compress|plain takeover|none EXPECT GROUP [LIMIT]
+//   ws-oracle-rust yawc-golden OUT takeover|none        capture the frames yawc writes for the golden messages
 //
 // tungstenite 0.30.0 has no permessage-deflate, so it is the oracle for plain RFC 6455 traffic; yawc 0.5.0
 // is the Rust oracle for permessage-deflate (RFC 7692) with and without context takeover.
@@ -59,6 +60,7 @@ fn main() {
         "tung-server" => tung_server(&arg(2, "127.0.0.1:9401"), arg(3, "0").parse().unwrap_or(0)),
         "tung-client" => tung_client(&arg(2, ""), &arg(3, "all"), arg(4, "0").parse().unwrap_or(0)),
         "yawc-server" => yawc_side::server(&arg(2, "127.0.0.1:9501"), arg(3, "plain") == "compress", arg(4, "takeover") == "takeover", arg(5, "0").parse().unwrap_or(0)),
+        "yawc-golden" => yawc_side::golden(&arg(2, "pmd_yawc.txt"), arg(3, "takeover") == "takeover"),
         "yawc-client" => yawc_side::client(&arg(2, ""), arg(3, "plain") == "compress", arg(4, "takeover") == "takeover", &arg(5, ""), &arg(6, "all"), arg(7, "0").parse().unwrap_or(0)),
         _ => {
             eprintln!("usage: ws-oracle-rust tung-server|tung-client|yawc-server|yawc-client ...");
@@ -544,5 +546,111 @@ mod yawc_side {
             report(&format!("{label}/server initiated close code and reason"), ok, "wrong close frame");
         }
         done();
+    }
+
+    // ---- golden capture: the frames yawc writes for a list of messages, read back from a raw socket
+
+    fn golden_messages() -> Vec<(bool, Vec<u8>)> {
+        let fox = b"the quick brown fox jumps over the lazy dog, the quick brown fox jumps over the lazy dog".to_vec();
+        vec![
+            (false, b"hello".to_vec()),
+            (false, vec![]),
+            (true, vec![]),
+            (false, "Hello, \u{4e16}\u{754c}! \u{1F30D}".as_bytes().to_vec()),
+            (false, b"abc".repeat(100)),
+            (true, gen_pattern(1000, 5)),
+            (true, gen_bin(5000)),
+            (false, fox.clone()),
+            (false, fox),
+            (true, gen_pattern(30000, 9)),
+            (false, gen_text(2000).into_bytes()),
+            (true, gen_bin(20000)),
+            (false, b"last".to_vec()),
+        ]
+    }
+
+    fn hex_or_dash(b: &[u8]) -> String {
+        if b.is_empty() {
+            "-".to_string()
+        } else {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+    }
+
+    #[tokio::main]
+    pub async fn golden(out: &str, takeover: bool) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let msgs = golden_messages();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server_msgs = msgs.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(stream);
+            let opts = options(true, takeover, 0, 8000);
+            let svc = service_fn(move |mut req: Request<Incoming>| {
+                let opts = opts.clone();
+                let msgs = server_msgs.clone();
+                async move {
+                    let (response, fut) = WebSocket::upgrade_with_options(&mut req, opts).expect("upgrade");
+                    tokio::spawn(async move {
+                        let mut ws = fut.await.expect("ws");
+                        for (binary, data) in msgs {
+                            let f = if binary { Frame::binary(data) } else { Frame::text(data) };
+                            ws.send(f).await.expect("send");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    });
+                    Ok::<Response<Empty<Bytes>>, std::convert::Infallible>(response)
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).with_upgrades().await;
+        });
+        let mut conn = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        conn.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n").await.unwrap();
+        let mut br = BufReader::new(conn);
+        let mut ext = String::new();
+        loop {
+            let mut line = String::new();
+            br.read_line(&mut line).await.unwrap();
+            if line.to_lowercase().starts_with("sec-websocket-extensions:") {
+                ext = line["sec-websocket-extensions:".len()..].trim().to_string();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut text = format!("EXT {ext}\n");
+        for (binary, data) in &msgs {
+            let mut frames: Vec<String> = vec![];
+            loop {
+                let mut h = [0u8; 2];
+                br.read_exact(&mut h).await.unwrap();
+                let mut hdr = h.to_vec();
+                let mut n = (h[1] & 127) as usize;
+                if n == 126 {
+                    let mut e = [0u8; 2];
+                    br.read_exact(&mut e).await.unwrap();
+                    hdr.extend_from_slice(&e);
+                    n = ((e[0] as usize) << 8) | e[1] as usize;
+                } else if n == 127 {
+                    let mut e = [0u8; 8];
+                    br.read_exact(&mut e).await.unwrap();
+                    hdr.extend_from_slice(&e);
+                    n = e.iter().fold(0usize, |a, b| (a << 8) | *b as usize);
+                }
+                let mut p = vec![0u8; n];
+                br.read_exact(&mut p).await.unwrap();
+                hdr.extend_from_slice(&p);
+                frames.push(hex_or_dash(&hdr));
+                if h[0] & 0x80 != 0 {
+                    break;
+                }
+            }
+            text.push_str(&format!("MSG {} {} {}\n", if *binary { "B" } else { "T" }, hex_or_dash(data), frames.join(",")));
+        }
+        std::fs::write(out, text).unwrap();
+        println!("wrote {out}");
+        std::process::exit(0);
     }
 }

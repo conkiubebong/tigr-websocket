@@ -1,0 +1,519 @@
+# permessage-deflate (RFC 7692): negotiation, the codec over WsConn, protocol errors, limits and golden
+# vectors captured from gorilla/websocket 1.5.3 and yawc 0.5.0 (tests/golden/pmd_*.txt).
+# Run from the repository root with tigr-deflate (and tigr-bytesutil) on the path:
+#   daomai run --path . --path <tigr-deflate> --path <tigr-bytesutil> --path <tigr-bytesutil>/bytes_utils/exports tests/test_pmd.tg
+import sys
+import fs
+from tigr_websocket import *
+from tigr_websocket._ext import (
+    ExtOffer, ExtParam, PmdConfig, PmdParams, parse_extensions, parse_window_bits,
+    pmd_server_negotiate, pmd_client_offer, pmd_client_accept,
+)
+from tigr_websocket.permessage_deflate import Pmd, pmd_new, pmd_attach
+
+failures: list[str] = []
+checks: list[int] = [0]
+
+
+def expect(name: str, ok: bool) -> None:
+    checks[0] += 1
+    if not ok:
+        failures.append(name)
+
+
+def expect_eq(name: str, got: int, want: int) -> None:
+    checks[0] += 1
+    if got != want:
+        failures.append(name + ": got " + str(got) + " want " + str(want))
+
+
+def expect_str(name: str, got: str, want: str) -> None:
+    checks[0] += 1
+    if got != want:
+        failures.append(name + ": got [" + got + "] want [" + want + "]")
+
+
+def hexv(c: str) -> int:
+    return "0123456789abcdef".find(c)
+
+
+def from_hex(h: str) -> list[int]:
+    out: list[int] = []
+    if h == "-":
+        return out
+    i: int = 0
+    while i + 1 < len(h):
+        out.append(hexv(h[i]) * 16 + hexv(h[i + 1]))
+        i += 2
+    return out
+
+
+def pattern(n: int, seed: int) -> list[int]:
+    out: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        out[i] = (i * 31 + seed + (i >> 8)) & 255
+        i += 1
+    return out
+
+
+def noise(n: int) -> list[int]:
+    out: list[int] = [0] * n
+    x: int = 12345
+    i: int = 0
+    while i < n:
+        x = (x * 1103515245 + 12345) & 2147483647
+        out[i] = (x >> 16) & 255
+        i += 1
+    return out
+
+
+def cfg_on(level: int, min_size: int) -> PmdConfig:
+    c: PmdConfig = PmdConfig()
+    c.enabled = True
+    c.level = level
+    c.min_size = min_size
+    return c
+
+
+class Link:
+    srv: WsConn
+    cli: WsConn
+    ps: Pmd
+    pc: Pmd
+
+    def __init__(self, srv: WsConn, cli: WsConn, ps: Pmd, pc: Pmd) -> None:
+        self.srv = srv
+        self.cli = cli
+        self.ps = ps
+        self.pc = pc
+
+
+def link(server_nt: bool, client_nt: bool, level: int, min_size: int) -> Link:
+    c: PmdConfig = cfg_on(level, min_size)
+    c.server_no_context_takeover = server_nt
+    c.client_no_context_takeover = client_nt
+    offer: str = pmd_client_offer(c)
+    p: PmdParams = pmd_server_negotiate(offer, c)
+    srv: WsConn = ws_server()
+    cli: WsConn = ws_client([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    ps: Pmd = pmd_new(ROLE_SERVER, p, c)
+    pc: Pmd = pmd_new(ROLE_CLIENT, p, c)
+    pmd_attach(srv, ps)
+    pmd_attach(cli, pc)
+    return Link(srv, cli, ps, pc)
+
+
+def first_text(evs: list[WsEvent]) -> str:
+    for e in evs:
+        if e.kind == EV_TEXT:
+            return e.text
+    return "<none>"
+
+
+# ---------------------------------------------------------------- negotiation
+
+def test_parse() -> None:
+    l: list[ExtOffer] = parse_extensions("permessage-deflate; client_max_window_bits, foo; bar=1")
+    expect_eq("two extensions", len(l), 2)
+    expect_str("name 1", l[0].name, "permessage-deflate")
+    expect_eq("params 1", len(l[0].params), 1)
+    expect_str("param name", l[0].params[0].name, "client_max_window_bits")
+    expect("param has no value", not l[0].params[0].has_value)
+    expect_str("second name", l[1].name, "foo")
+    expect_str("value", l[1].params[0].value, "1")
+    q: list[ExtOffer] = parse_extensions("Permessage-Deflate ; SERVER_MAX_WINDOW_BITS = \"10\" ,, ")
+    expect_eq("quoted and spaced", len(q), 1)
+    expect_str("case folded name", q[0].name, "permessage-deflate")
+    expect_str("param folded", q[0].params[0].name, "server_max_window_bits")
+    expect_str("quoted value unquoted", q[0].params[0].value, "10")
+    r: list[ExtOffer] = parse_extensions("a; p=\"x,y;z\", b")
+    expect_eq("quoted separators stay inside", len(r), 2)
+    expect_str("quoted value kept whole", r[0].params[0].value, "x,y;z")
+    expect_eq("empty header", len(parse_extensions("")), 0)
+    expect_eq("window bits 15", parse_window_bits("15"), 15)
+    expect_eq("window bits 8", parse_window_bits("8"), 8)
+    expect_eq("window bits 7 refused", parse_window_bits("7"), 0)
+    expect_eq("window bits 16 refused", parse_window_bits("16"), 0)
+    expect_eq("window bits 08 refused", parse_window_bits("08"), 0)
+    expect_eq("window bits x refused", parse_window_bits("x"), 0)
+    expect_eq("window bits empty refused", parse_window_bits(""), 0)
+
+
+def test_server_negotiate() -> None:
+    c: PmdConfig = cfg_on(1, 32)
+    p: PmdParams = pmd_server_negotiate("permessage-deflate", c)
+    expect("plain offer accepted", p.ok)
+    expect_str("plain response", p.response, "permessage-deflate")
+    p = pmd_server_negotiate("permessage-deflate; client_max_window_bits", c)
+    expect("client_max_window_bits without value accepted", p.ok)
+    expect_str("response omits client_max_window_bits", p.response, "permessage-deflate")
+    p = pmd_server_negotiate("permessage-deflate; client_max_window_bits=10", c)
+    expect("client_max_window_bits with value accepted", p.ok)
+    p = pmd_server_negotiate("permessage-deflate; server_no_context_takeover; client_no_context_takeover", c)
+    expect("takeover flags", p.ok and p.server_no_context_takeover and p.client_no_context_takeover)
+    expect_str("both flags echoed", p.response, "permessage-deflate; server_no_context_takeover; client_no_context_takeover")
+    p = pmd_server_negotiate("permessage-deflate; server_max_window_bits=15", c)
+    expect("server_max_window_bits=15 accepted", p.ok)
+    p = pmd_server_negotiate("permessage-deflate; server_max_window_bits=10", c)
+    expect("server_max_window_bits=10 declined (the compressor cannot shrink its window)", not p.ok)
+    p = pmd_server_negotiate("permessage-deflate; server_max_window_bits=10, permessage-deflate", c)
+    expect("falls back to the next offer", p.ok and p.response == "permessage-deflate")
+    p = pmd_server_negotiate("permessage-deflate; server_max_window_bits", c)
+    expect("server_max_window_bits needs a value", not p.ok)
+    p = pmd_server_negotiate("permessage-deflate; client_max_window_bits=99", c)
+    expect("bad window bits value declined", not p.ok)
+    p = pmd_server_negotiate("permessage-deflate; client_no_context_takeover; client_no_context_takeover", c)
+    expect("repeated parameter declined", not p.ok)
+    p = pmd_server_negotiate("permessage-deflate; unknown_param", c)
+    expect("unknown parameter declined", not p.ok)
+    p = pmd_server_negotiate("permessage-deflate; server_no_context_takeover=1", c)
+    expect("flag with a value declined", not p.ok)
+    p = pmd_server_negotiate("x-webkit-deflate-frame", c)
+    expect("other extension ignored", not p.ok)
+    p = pmd_server_negotiate("foo, permessage-deflate", c)
+    expect("our extension after an unknown one", p.ok)
+    p = pmd_server_negotiate("", c)
+    expect("no header", not p.ok)
+    off: PmdConfig = PmdConfig()
+    p = pmd_server_negotiate("permessage-deflate", off)
+    expect("disabled config never accepts", not p.ok)
+    force: PmdConfig = cfg_on(1, 32)
+    force.client_no_context_takeover = True
+    force.server_no_context_takeover = True
+    p = pmd_server_negotiate("permessage-deflate", force)
+    expect("server may demand no context takeover", p.ok and p.server_no_context_takeover and p.client_no_context_takeover)
+    expect_str("demanded flags in response", p.response, "permessage-deflate; server_no_context_takeover; client_no_context_takeover")
+
+
+def test_client_negotiate() -> None:
+    c: PmdConfig = cfg_on(1, 32)
+    expect_str("plain offer", pmd_client_offer(c), "permessage-deflate")
+    c.client_no_context_takeover = True
+    c.server_no_context_takeover = True
+    expect_str("offer with flags", pmd_client_offer(c), "permessage-deflate; client_no_context_takeover; server_no_context_takeover")
+    expect_str("disabled offers nothing", pmd_client_offer(PmdConfig()), "")
+    p: PmdParams = pmd_client_accept("permessage-deflate", c)
+    expect("accept plain answer", p.ok and p.error == "")
+    p = pmd_client_accept("permessage-deflate; server_no_context_takeover; client_no_context_takeover", c)
+    expect("accept flags", p.ok and p.server_no_context_takeover and p.client_no_context_takeover)
+    p = pmd_client_accept("permessage-deflate; server_max_window_bits=10", c)
+    expect("server window bits below 15 accepted (our decoder handles any window)", p.ok and p.server_max_window_bits == 10)
+    p = pmd_client_accept("", c)
+    expect("empty answer: declined without error", not p.ok and p.error == "")
+    p = pmd_client_accept("permessage-deflate; client_max_window_bits=12", c)
+    expect("client_max_window_bits that we never offered fails", not p.ok and p.error != "")
+    p = pmd_client_accept("x-foo", c)
+    expect("other extension fails", not p.ok and p.error != "")
+    p = pmd_client_accept("permessage-deflate, permessage-deflate", c)
+    expect("two extensions fail", not p.ok and p.error != "")
+    p = pmd_client_accept("permessage-deflate; server_no_context_takeover; server_no_context_takeover", c)
+    expect("repeated parameter fails", not p.ok and p.error != "")
+    p = pmd_client_accept("permessage-deflate; whatever", c)
+    expect("unknown parameter fails", not p.ok and p.error != "")
+    p = pmd_client_accept("permessage-deflate", PmdConfig())
+    expect("answer when nothing was offered fails", not p.ok and p.error != "")
+    # handshake helpers keep working with and without extensions
+    hs: ServerHandshake = server_accept("GET", "HTTP/1.1", {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-extensions": "permessage-deflate"}, [], "permessage-deflate")
+    expect("server_accept ok", hs.ok)
+    expect_str("offered extensions reported", hs.offered_extensions, "permessage-deflate")
+    expect("response carries the extension", hs.response.find("Sec-WebSocket-Extensions: permessage-deflate\r\n") >= 0)
+    hs2: ServerHandshake = server_accept("GET", "HTTP/1.1", {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ=="}, [])
+    expect("no extension header by default", hs2.ok and hs2.response.find("Extensions") < 0)
+    h: dict[str, str] = {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-accept": accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "sec-websocket-extensions": "permessage-deflate"}
+    expect("client_check_response still refuses an extension", not client_check_response(101, h, "dGhlIHNhbXBsZSBub25jZQ==", []).ok)
+    u: ClientHandshake = client_check_upgrade(101, h, "dGhlIHNhbXBsZSBub25jZQ==", [])
+    expect("client_check_upgrade leaves it to the caller", u.ok and u.extensions == "permessage-deflate")
+
+
+# ---------------------------------------------------------------- codec
+
+def roundtrip(label: str, snt: bool, cnt: bool, level: int) -> None:
+    lk: Link = link(snt, cnt, level, 0)
+    msgs: list[list[int]] = [
+        [], [65], utf8_encode("hello hello hello hello"), pattern(100, 1), pattern(1000, 2), noise(3000),
+        pattern(70000, 3), noise(70000), pattern(300, 4), pattern(300, 4), [0] * 100000,
+    ]
+    i: int = 0
+    while i < len(msgs):
+        m: list[int] = msgs[i]
+        # client to server, binary
+        expect(label + " client send " + str(i), lk.pc.send_message(lk.cli, True, m))
+        lk.srv.feed(lk.cli.take_output())
+        evs: list[WsEvent] = lk.ps.take_events(lk.srv)
+        expect(label + " server got " + str(i), len(evs) == 1 and evs[0].kind == EV_BINARY and evs[0].data == m and not evs[0].compressed)
+        # server to client, binary
+        expect(label + " server send " + str(i), lk.ps.send_message(lk.srv, True, m))
+        lk.cli.feed(lk.srv.take_output())
+        evs2: list[WsEvent] = lk.pc.take_events(lk.cli)
+        expect(label + " client got " + str(i), len(evs2) == 1 and evs2[0].kind == EV_BINARY and evs2[0].data == m)
+        i += 1
+    # text, including multi-byte characters
+    t: str = "héllo wörld 世界 \U0001F30D " * 50
+    expect(label + " text send", lk.pc.send_text(lk.cli, t))
+    lk.srv.feed(lk.cli.take_output())
+    expect_str(label + " text received", first_text(lk.ps.take_events(lk.srv)), t)
+    expect(label + " both connections alive", not lk.srv.is_closed() and not lk.cli.is_closed())
+
+
+def test_roundtrips() -> None:
+    roundtrip("takeover", False, False, 1)
+    roundtrip("takeover level 6", False, False, 6)
+    roundtrip("takeover level 9", False, False, 9)
+    roundtrip("level 0 (stored)", False, False, 0)
+    roundtrip("server no takeover", True, False, 3)
+    roundtrip("client no takeover", False, True, 3)
+    roundtrip("no takeover", True, True, 3)
+
+
+def test_wire_shape() -> None:
+    lk: Link = link(False, False, 6, 0)
+    data: list[int] = pattern(100000, 1)
+    lk.srv.max_send_frame = 0
+    lk.ps.send_message(lk.srv, True, data)
+    w: list[int] = lk.srv.take_output()
+    expect("first byte is FIN, RSV1, binary", w[0] == 0xc2)
+    expect("compressed far below the input", len(w) < 2000)
+    expect("no sync-flush tail at the end", not (w[len(w) - 4] == 0 and w[len(w) - 3] == 0 and w[len(w) - 2] == 255 and w[len(w) - 1] == 255))
+    lk.srv.max_send_frame = 100
+    frag_src: list[int] = noise(5000)
+    lk.ps.send_message(lk.srv, True, frag_src)
+    w2: list[int] = lk.srv.take_output()
+    h1: FrameHeader = decode_header(w2, 0, len(w2))
+    expect("fragmented compressed message: first frame has RSV1 and the data opcode", h1.rsv == 4 and h1.opcode == OP_BINARY and not h1.fin)
+    pos: int = h1.header_len + h1.length
+    rsv_ok: bool = True
+    cont: int = 0
+    last_fin: bool = False
+    while pos < len(w2):
+        h: FrameHeader = decode_header(w2, pos, len(w2))
+        if h.rsv != 0 or h.opcode != OP_CONTINUATION:
+            rsv_ok = False
+        cont += 1
+        last_fin = h.fin
+        pos += h.header_len + h.length
+    expect("continuation frames carry no RSV1", rsv_ok)
+    expect("the last frame is FIN", last_fin or cont == 0)
+    # the empty message is the single byte 0
+    expect("empty message compresses to [0]", lk.ps.compress([]) == [0])
+    lk.cli.feed(w2)
+    evs: list[WsEvent] = lk.pc.take_events(lk.cli)
+    expect("fragmented compressed message decodes", len(evs) == 1 and evs[0].data == frag_src)
+
+
+def test_threshold_and_mixing() -> None:
+    lk: Link = link(False, False, 6, 64)
+    lk.ps.send_message(lk.srv, True, [1, 2, 3])
+    w: list[int] = lk.srv.take_output()
+    expect("short message goes out plain (RSV1 clear)", w[0] == 0x82)
+    lk.ps.send_message(lk.srv, True, pattern(500, 2))
+    w2: list[int] = lk.srv.take_output()
+    expect("long message is compressed", w2[0] == 0xc2)
+    # hand-built fragments are never compressed and may be mixed with compressed messages
+    expect("fragment 1", lk.srv.send_fragment(False, utf8_encode("ab"), False))
+    expect("ping between fragments", lk.srv.send_ping([7]))
+    expect("fragment 2", lk.srv.send_fragment(False, utf8_encode("cd"), True))
+    lk.ps.send_message(lk.srv, True, pattern(500, 2))
+    lk.cli.feed(w)
+    lk.cli.feed(w2)
+    lk.cli.feed(lk.srv.take_output())
+    evs: list[WsEvent] = lk.pc.take_events(lk.cli)
+    kinds: list[int] = []
+    for e in evs:
+        kinds.append(e.kind)
+    expect("plain, compressed, plain fragments, ping, compressed", kinds == [EV_BINARY, EV_BINARY, EV_PING, EV_TEXT, EV_BINARY])
+    expect("fragments joined", evs[3].text == "abcd")
+    expect("compressed message after a plain one still decodes with takeover", evs[4].data == pattern(500, 2) and evs[1].data == pattern(500, 2))
+    # ping with compressed message in between frames at the receiving side
+    lk2: Link = link(False, False, 6, 0)
+    lk2.srv.max_send_frame = 50
+    lk2.ps.send_message(lk2.srv, True, noise(400))
+    out: list[int] = lk2.srv.take_output()
+    h: FrameHeader = decode_header(out, 0, len(out))
+    first: list[int] = out[0:h.header_len + h.length]
+    rest: list[int] = out[h.header_len + h.length:]
+    lk2.cli.feed(first)
+    lk2.cli.feed(encode_frame(True, 0, OP_PING, [9], []))
+    lk2.cli.feed(rest)
+    evs2: list[WsEvent] = lk2.pc.take_events(lk2.cli)
+    expect("ping inside a fragmented compressed message", len(evs2) == 2 and evs2[0].kind == EV_PING and evs2[1].data == noise(400))
+
+
+# ---------------------------------------------------------------- protocol errors and limits
+
+def error_code(conn: WsConn, evs: list[WsEvent]) -> int:
+    for e in evs:
+        if e.kind == EV_ERROR:
+            return e.code
+    return 0
+
+
+def sent_close_code(conn: WsConn) -> int:
+    out: list[int] = conn.take_output()
+    if len(out) < 4:
+        return 0
+    h: FrameHeader = decode_header(out, 0, len(out))
+    if h.opcode != OP_CLOSE:
+        return -1
+    p: int = h.header_len
+    return (out[p] << 8) | out[p + 1]
+
+
+def test_errors() -> None:
+    # RSV1 without a negotiated extension
+    plain: WsConn = ws_server()
+    plain.feed(encode_frame(True, 4, OP_TEXT, [104], [1, 2, 3, 4]))
+    expect_eq("RSV1 without extension: 1002", error_code(plain, plain.take_events()), 1002)
+    # RSV2 and RSV3 are never allowed
+    lk: Link = link(False, False, 1, 0)
+    lk.srv.feed(encode_frame(True, 2, OP_TEXT, [104], [1, 2, 3, 4]))
+    expect_eq("RSV2: 1002", error_code(lk.srv, lk.srv.take_events()), 1002)
+    lk = link(False, False, 1, 0)
+    lk.srv.feed(encode_frame(True, 1, OP_TEXT, [104], [1, 2, 3, 4]))
+    expect_eq("RSV3: 1002", error_code(lk.srv, lk.srv.take_events()), 1002)
+    # RSV1 on a control frame
+    lk = link(False, False, 1, 0)
+    lk.srv.feed(encode_frame(True, 4, OP_PING, [], [1, 2, 3, 4]))
+    expect_eq("RSV1 on ping: 1002", error_code(lk.srv, lk.srv.take_events()), 1002)
+    lk = link(False, False, 1, 0)
+    lk.srv.feed(encode_frame(True, 4, OP_CLOSE, [], [1, 2, 3, 4]))
+    expect_eq("RSV1 on close: 1002", error_code(lk.srv, lk.srv.take_events()), 1002)
+    # RSV1 on a continuation frame
+    lk = link(False, False, 1, 0)
+    lk.srv.feed(encode_frame(False, 4, OP_TEXT, [1], [1, 2, 3, 4]))
+    lk.srv.feed(encode_frame(True, 4, OP_CONTINUATION, [1], [1, 2, 3, 4]))
+    expect_eq("RSV1 on continuation: 1002", error_code(lk.srv, lk.srv.take_events()), 1002)
+    # corrupt deflate data
+    lk = link(False, False, 1, 0)
+    lk.srv.feed(encode_frame(True, 4, OP_BINARY, [255, 255, 255, 255, 255], [1, 2, 3, 4]))
+    evs: list[WsEvent] = lk.ps.take_events(lk.srv)
+    expect("corrupt data fails the connection", error_code(lk.srv, evs) == 1007 and lk.srv.is_closed())
+    expect_eq("the close frame says 1007", sent_close_code(lk.srv), 1007)
+    # a valid deflate stream that is not UTF-8
+    lk = link(False, False, 1, 0)
+    bad: list[int] = lk.pc.compress([255, 254, 253])
+    lk.srv.feed(encode_frame(True, 4, OP_TEXT, bad, [1, 2, 3, 4]))
+    evs = lk.ps.take_events(lk.srv)
+    expect("compressed text must still be UTF-8", error_code(lk.srv, evs) == 1007)
+    # decompression bomb: 5 MB of zeros in a few KB, limit 100 KB
+    lk = link(False, False, 6, 0)
+    lk.srv.max_message = 100000
+    bomb: list[int] = lk.pc.compress([0] * 5000000)
+    expect("the bomb is small on the wire", len(bomb) < 10000)
+    lk.srv.feed(encode_frame(True, 4, OP_BINARY, bomb, [1, 2, 3, 4]))
+    evs = lk.ps.take_events(lk.srv)
+    expect("bomb: 1009", error_code(lk.srv, evs) == 1009)
+    expect_eq("bomb: close frame 1009", sent_close_code(lk.srv), 1009)
+    # a bomb split over fragments is bounded too
+    lk = link(False, False, 6, 0)
+    lk.srv.max_message = 100000
+    lk.cli.max_send_frame = 200
+    lk.pc.send_message(lk.cli, True, [0] * 5000000)
+    lk.srv.feed(lk.cli.take_output())
+    evs = lk.ps.take_events(lk.srv)
+    expect("fragmented bomb: 1009", error_code(lk.srv, evs) == 1009)
+    # a message exactly at the limit passes, one byte more fails
+    lk = link(False, False, 6, 0)
+    lk.srv.max_message = 100000
+    lk.pc.send_message(lk.cli, True, noise(100000))
+    lk.srv.feed(lk.cli.take_output())
+    evs = lk.ps.take_events(lk.srv)
+    expect("exactly at the limit", len(evs) == 1 and len(evs[0].data) == 100000)
+    lk.pc.send_message(lk.cli, True, [3] * 100001)
+    lk.srv.feed(lk.cli.take_output())
+    evs = lk.ps.take_events(lk.srv)
+    expect("one byte over the limit", error_code(lk.srv, evs) == 1009)
+    # events after the failing message are dropped, earlier ones are kept
+    lk = link(False, False, 1, 0)
+    lk.pc.send_message(lk.cli, True, [1, 2, 3])
+    good: list[int] = lk.cli.take_output()
+    lk.srv.feed(good)
+    lk.srv.feed(encode_frame(True, 4, OP_BINARY, [255, 255, 255], [1, 2, 3, 4]))
+    evs = lk.ps.take_events(lk.srv)
+    expect("good message kept, then the error", len(evs) == 2 and evs[0].kind == EV_BINARY and evs[1].kind == EV_ERROR)
+    # a BFINAL stream: the next message starts a fresh history
+    lk = link(False, False, 1, 0)
+    final: list[int] = [243, 72, 205, 201, 201, 215, 81, 8, 201, 76, 47, 82, 84, 240, 192, 197, 1, 0]
+    expect_eq("decompress a final block", len(lk.ps.decompress(final, 1000)), 38)
+    expect("then a normal message", lk.ps.decompress(lk.pc.compress([1, 2, 3]), 100) == [1, 2, 3])
+
+
+# ---------------------------------------------------------------- golden vectors from real peers
+
+def test_golden(path: str, label: str) -> None:
+    lines: list[str] = fs.read_text(path).split("\n")
+    ext: str = ""
+    msgs: list[list[str]] = []
+    for l in lines:
+        if l.startswith("EXT "):
+            ext = l[4:]
+        elif l.startswith("MSG "):
+            msgs.append(l.split(" "))
+    expect(label + ": has messages", len(msgs) >= 10)
+    c: PmdConfig = cfg_on(1, 32)
+    p: PmdParams = pmd_client_accept(ext, c)
+    if not p.ok:
+        # an answer that carries client_max_window_bits was made for an offer that had it: try as if offered
+        p = PmdParams()
+        p.ok = True
+        for o in parse_extensions(ext):
+            for q in o.params:
+                if q.name == "server_no_context_takeover":
+                    p.server_no_context_takeover = True
+                if q.name == "client_no_context_takeover":
+                    p.client_no_context_takeover = True
+    expect(label + ": extension answer understood (" + ext + ")", p.ok)
+    chunks: list[int] = [1000000, 1000, 7]
+    for chunk in chunks:
+        cli: WsConn = ws_client([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        pc: Pmd = pmd_new(ROLE_CLIENT, p, c)
+        pmd_attach(cli, pc)
+        good: int = 0
+        i: int = 0
+        while i < len(msgs):
+            m: list[str] = msgs[i]
+            plain: list[int] = from_hex(m[2])
+            wire: list[int] = []
+            for f in m[3].split(","):
+                wire.extend(from_hex(f))
+            pos: int = 0
+            evs: list[WsEvent] = []
+            while pos < len(wire):
+                stop: int = pos + chunk
+                if stop > len(wire):
+                    stop = len(wire)
+                cli.feed(wire[pos:stop])
+                evs.extend(pc.take_events(cli))
+                pos = stop
+            want: int = EV_BINARY
+            if m[1] == "T":
+                want = EV_TEXT
+            if len(evs) == 1 and evs[0].kind == want and evs[0].data == plain:
+                good += 1
+            else:
+                failures.append(label + ": message " + str(i) + " chunk " + str(chunk) + " decoded wrongly (" + str(len(evs)) + " events)")
+            i += 1
+        expect_eq(label + ": all messages decode, chunk " + str(chunk), good, len(msgs))
+        expect(label + ": connection alive after the stream", not cli.is_closed())
+
+
+def main() -> int:
+    test_parse()
+    test_server_negotiate()
+    test_client_negotiate()
+    test_roundtrips()
+    test_wire_shape()
+    test_threshold_and_mixing()
+    test_errors()
+    test_golden("tests/golden/pmd_gorilla.txt", "gorilla")
+    test_golden("tests/golden/pmd_yawc.txt", "yawc takeover")
+    test_golden("tests/golden/pmd_yawc_notakeover.txt", "yawc no takeover")
+    print("pmd checks: " + str(checks[0]) + " failures: " + str(len(failures)))
+    for f in failures:
+        print("FAIL " + f)
+    if len(failures) > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())

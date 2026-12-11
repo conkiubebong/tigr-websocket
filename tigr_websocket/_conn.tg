@@ -1,8 +1,8 @@
-﻿"""Sans-IO WebSocket connection (RFC 6455): feed received bytes in, take events and
+"""Sans-IO WebSocket connection (RFC 6455): feed received bytes in, take events and
 bytes to send out. It never touches a socket, a clock or an operating-system RNG."""
 
 from ._frame import (
-    FrameHeader, HDR_INCOMPLETE, HDR_ERROR, OP_CONTINUATION, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG,
+    unmask_in_place, FrameHeader, HDR_INCOMPLETE, HDR_ERROR, OP_CONTINUATION, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG,
     decode_header, encode_frame, mask_bytes, valid_close_code,
 )
 from ._utf8 import Utf8State, utf8_decode, utf8_encode
@@ -68,10 +68,10 @@ class WsConn:
     auto_pong: bool
     inbuf: list[int]
     inpos: int
-    outbuf: list[int]
+    out_box: list[list[int]]
     events: list[WsEvent]
     msg_op: int
-    msg_data: list[int]
+    msg_box: list[list[int]]
     msg_utf8: Utf8State
     send_op: int
     send_utf8: Utf8State
@@ -97,10 +97,10 @@ class WsConn:
         self.auto_pong = True
         self.inbuf = []
         self.inpos = 0
-        self.outbuf = []
+        self.out_box = []
         self.events = []
         self.msg_op = 0
-        self.msg_data = []
+        self.msg_box = []
         self.msg_utf8 = Utf8State()
         self.send_op = 0
         self.send_utf8 = Utf8State()
@@ -144,7 +144,8 @@ class WsConn:
 
     def _next_mask(self) -> list[int]:
         if len(self.fixed_mask) == 4:
-            return self.fixed_mask
+            fixed: list[int] = self.fixed_mask[0:4]
+            return fixed
         if len(self.pool) >= 4:
             key: list[int] = self.pool[0:4]
             del self.pool[0:4]
@@ -165,10 +166,10 @@ class WsConn:
         if self.role == ROLE_CLIENT:
             mask = self._next_mask()
         frame: list[int] = encode_frame(fin, rsv, opcode, payload, mask)
-        if len(self.outbuf) == 0:
-            self.outbuf = frame
+        if len(self.out_box) == 0:
+            self.out_box.append(frame)
         else:
-            self.outbuf.extend(frame)
+            self.out_box[0].extend(frame)
 
     # ---- receiving -------------------------------------------------------
 
@@ -205,23 +206,39 @@ class WsConn:
                 self._fail(CLOSE_PROTOCOL, "server frame is masked")
                 break
             if h.opcode < 8:
-                if h.length > self.max_frame:
+                lim_frame: int = self.max_frame
+                lim_msg: int = self.max_message
+                comp: bool = self.msg_comp
+                if h.opcode != OP_CONTINUATION:
+                    comp = h.rsv == 4
+                if comp:
+                    # A compressed message may be a little longer than its plain text (stored blocks, headers):
+                    # the limits count plain bytes, the decoder enforces them after inflating.
+                    lim_frame = lim_frame + (lim_frame >> 3) + 1024
+                    lim_msg = lim_msg + (lim_msg >> 3) + 1024
+                if h.length > lim_frame:
                     self._fail(CLOSE_TOO_BIG, "frame payload exceeds the frame limit")
                     break
-                if len(self.msg_data) + h.length > self.max_message:
+                if self._msg_len() + h.length > lim_msg:
                     self._fail(CLOSE_TOO_BIG, "message exceeds the message limit")
                     break
             total: int = h.header_len + h.length
             if end - self.inpos < total:
                 break
             start: int = self.inpos + h.header_len
-            payload: list[int] = []
+            payload: list[int] = self.inbuf[start:start + h.length]
             if h.masked:
-                payload = mask_bytes(self.inbuf, start, start + h.length, h.mask)
-            else:
-                payload = self.inbuf[start:start + h.length]
+                unmask_in_place(payload, h.mask)
             self.inpos += total
-            self._on_frame(h.fin, h.opcode, payload, h.rsv == 4)
+            if h.opcode >= 8:
+                self._on_control(h.opcode, payload)
+            elif self._data_frame_ok(h.fin, h.opcode, payload, h.rsv == 4):
+                if len(self.msg_box) == 0:
+                    self.msg_box.append(payload)
+                else:
+                    self.msg_box[0].extend(payload)
+                if h.fin:
+                    self._data_done()
         if self.inpos > 0:
             if self.inpos >= len(self.inbuf):
                 self.inbuf = []
@@ -230,6 +247,11 @@ class WsConn:
             self.inpos = 0
         if self.dead or self.recv_close:
             self.inbuf = []
+
+    def _msg_len(self) -> int:
+        if len(self.msg_box) == 0:
+            return 0
+        return len(self.msg_box[0])
 
     def _fail(self, code: int, why: str) -> None:
         if not self.sent_close:
@@ -247,54 +269,55 @@ class WsConn:
         if not self.dead:
             self._fail(code, why)
 
-    def _on_frame(self, fin: bool, opcode: int, payload: list[int], comp: bool) -> None:
+    def _on_control(self, opcode: int, payload: list[int]) -> None:
         if opcode == OP_PING:
             ev: WsEvent = WsEvent(EV_PING)
-            ev.data = payload
+            copy: list[int] = payload[0:len(payload)]
+            ev.data = copy
             self.events.append(ev)
             if self.auto_pong and not self.sent_close:
                 self._emit(True, OP_PONG, payload)
             return
         if opcode == OP_PONG:
             ev2: WsEvent = WsEvent(EV_PONG)
-            ev2.data = payload
+            copy2: list[int] = payload[0:len(payload)]
+            ev2.data = copy2
             self.events.append(ev2)
             return
-        if opcode == OP_CLOSE:
-            self._on_close(payload)
-            return
+        self._on_close(payload)
+
+    def _data_frame_ok(self, fin: bool, opcode: int, payload: list[int], comp: bool) -> bool:
+        """Frame-order and UTF-8 checks of one data frame; fails the connection and returns False on a violation."""
         if opcode == OP_CONTINUATION:
             if self.msg_op == 0:
                 self._fail(CLOSE_PROTOCOL, "continuation frame without a message to continue")
-                return
+                return False
         else:
             if self.msg_op != 0:
                 self._fail(CLOSE_PROTOCOL, "new data frame while a fragmented message is open")
-                return
+                return False
             self.msg_op = opcode
             self.msg_comp = comp
         if self.msg_op == OP_TEXT and not self.msg_comp:
             if not self.msg_utf8.feed(payload, 0, len(payload)):
                 self._fail(CLOSE_INVALID_DATA, "text message is not valid UTF-8")
-                return
-        if len(self.msg_data) == 0:
-            self.msg_data = payload
-        else:
-            self.msg_data.extend(payload)
-        if not fin:
-            return
-        if self.msg_op == OP_TEXT and not self.msg_comp and not self.msg_utf8.complete():
-            self._fail(CLOSE_INVALID_DATA, "text message ends inside a UTF-8 sequence")
-            return
-        done: WsEvent = WsEvent(EV_TEXT)
+                return False
+            if fin and not self.msg_utf8.complete():
+                self._fail(CLOSE_INVALID_DATA, "text message ends inside a UTF-8 sequence")
+                return False
+        return True
+
+    def _data_done(self) -> None:
+        data: list[int] = self.msg_box.pop()
+        kind: int = EV_TEXT
         if self.msg_op == OP_BINARY:
-            done = WsEvent(EV_BINARY)
-        elif not self.msg_comp:
-            done.text = utf8_decode(self.msg_data)
+            kind = EV_BINARY
+        done: WsEvent = WsEvent(kind)
+        if kind == EV_TEXT and not self.msg_comp:
+            done.text = utf8_decode(data)
         done.compressed = self.msg_comp
-        done.data = self.msg_data
+        done.data = data
         self.events.append(done)
-        self.msg_data = []
         self.msg_op = 0
         self.msg_comp = False
         self.msg_utf8 = Utf8State()
@@ -315,32 +338,39 @@ class WsConn:
             if not tail.feed(payload, 2, n) or not tail.complete():
                 self._fail(CLOSE_INVALID_DATA, "close reason is not valid UTF-8")
                 return
-            reason = utf8_decode(payload[2:])
+            reason_bytes: list[int] = payload[2:n]
+            reason = utf8_decode(reason_bytes)
         ev: WsEvent = WsEvent(EV_CLOSE)
         ev.code = code
         ev.reason = reason
-        ev.data = payload
+        copy: list[int] = payload[0:n]
+        ev.data = copy
         self.events.append(ev)
         self.recv_close = True
         if not self.sent_close:
-            if n >= 2:
-                self._emit(True, OP_CLOSE, payload[0:2])
-            else:
-                self._emit(True, OP_CLOSE, [])
+            echo: list[int] = payload[0:2]
+            if n < 2:
+                echo = []
+            self._emit(True, OP_CLOSE, echo)
             self.sent_close = True
 
     def take_events(self) -> list[WsEvent]:
         """Return and clear the queued events, oldest first."""
-        out: list[WsEvent] = self.events
-        self.events = []
+        rev: list[WsEvent] = []
+        while len(self.events) > 0:
+            rev.append(self.events.pop())
+        out: list[WsEvent] = []
+        while len(rev) > 0:
+            out.append(rev.pop())
         return out
 
     def take_output(self) -> list[int]:
         """Return and clear the bytes that must be written to the transport."""
-        out: list[int] = self.outbuf
-        self.outbuf = []
+        if len(self.out_box) == 0:
+            none: list[int] = []
+            return none
+        out: list[int] = self.out_box.pop()
         return out
-
     # ---- sending ---------------------------------------------------------
 
     def _can_send_data(self) -> bool:
@@ -396,7 +426,8 @@ class WsConn:
             stop: int = at + size
             if stop > n:
                 stop = n
-            self._emit_rsv(stop >= n, rsv, op, data[at:stop])
+            chunk: list[int] = data[at:stop]
+            self._emit_rsv(stop >= n, rsv, op, chunk)
             op = OP_CONTINUATION
             rsv = 0
             at = stop
@@ -448,7 +479,8 @@ class WsConn:
         if code != 0:
             payload.append(code >> 8)
             payload.append(code & 255)
-            payload.extend(utf8_encode(reason))
+            rb: list[int] = utf8_encode(reason)
+            payload.extend(rb)
         self._emit(True, OP_CLOSE, payload)
         self.sent_close = True
 
@@ -458,7 +490,8 @@ class WsConn:
         if self.sent_close or self.dead:
             return False
         if code != 0:
-            if not valid_close_code(code) or len(utf8_encode(reason)) > 123:
+            reason_bytes: list[int] = utf8_encode(reason)
+            if not valid_close_code(code) or len(reason_bytes) > 123:
                 return False
         self._send_close_frame(code, reason)
         return True
@@ -471,5 +504,6 @@ def ws_client(entropy: list[int]) -> WsConn:
 
 def ws_server() -> WsConn:
     """Server endpoint: sends unmasked frames and requires masked client frames."""
-    return WsConn(ROLE_SERVER, [])
+    none: list[int] = []
+    return WsConn(ROLE_SERVER, none)
 

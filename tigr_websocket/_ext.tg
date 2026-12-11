@@ -43,6 +43,8 @@ class ExtOffer:
         return -1
 
     def count(self, name: str) -> int:
+        """How many parameters are called 
+ame."""
         n: int = 0
         i: int = 0
         while i < len(self.params):
@@ -100,7 +102,8 @@ def parse_extensions(header: str) -> list[ExtOffer]:
     """Parse a Sec-WebSocket-Extensions value (several header lines joined by commas are fine).
     Names and parameter names are lower-cased; empty list items are skipped."""
     out: list[ExtOffer] = []
-    for item in _split_top(header, ","):
+    items: list[str] = _split_top(header, ",")
+    for item in items:
         parts: list[str] = _split_top(item, ";")
         name: str = parts[0].strip().lower()
         if name == "":
@@ -116,7 +119,9 @@ def parse_extensions(header: str) -> list[ExtOffer]:
             if eq < 0:
                 offer.params.append(ExtParam(p.lower(), "", False))
             else:
-                offer.params.append(ExtParam(p[0:eq].strip().lower(), _unquote(p[eq + 1:].strip()), True))
+                pname: str = p[0:eq].strip().lower()
+                pval: str = _unquote(p[eq + 1:].strip())
+                offer.params.append(ExtParam(pname, pval, True))
         out.append(offer)
     return out
 

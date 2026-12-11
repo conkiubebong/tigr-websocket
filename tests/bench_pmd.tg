@@ -1,0 +1,119 @@
+# Throughput of the codec and of permessage-deflate. Build native and run (needs tigr-deflate on the path):
+#   daomai build --release --path . --path <tigr-deflate> --path <tigr-bytesutil> --path <tigr-bytesutil>/bytes_utils/exports tests/bench_pmd.tg -o bench_pmd.exe
+import sys
+import time
+from tigr_websocket import *
+from tigr_websocket._ext import PmdConfig, PmdParams, pmd_server_negotiate, pmd_client_offer
+from tigr_websocket.permessage_deflate import Pmd, pmd_new, pmd_attach
+
+
+def noise(n: int) -> list[int]:
+    out: list[int] = []
+    x: int = 12345
+    for i in range(n):
+        x = (x * 1103515245 + 12345) & 2147483647
+        out.append((x >> 16) & 255)
+    return out
+
+
+def text_bytes(n: int) -> list[int]:
+    """JSON-like log lines with varying numbers: compressible, but not a repeated unit."""
+    parts: list[str] = []
+    total: int = 0
+    i: int = 0
+    while total < n:
+        line: str = "{\"id\": " + str(1000 + i * 7) + ", \"user\": \"user-" + str((i * 7919) % 1000) + "\", \"score\": " + str((i * 104729) % 977) + ", \"ok\": true}\n"
+        parts.append(line)
+        total += len(line)
+        i += 1
+    return utf8_encode("".join(parts))[0:n]
+
+
+def rate(label: str, bytes_done: int, secs: float) -> None:
+    print(label + ": " + str(bytes_done / 1000000.0 / secs) + " MB/s")
+
+
+def main() -> int:
+    key: list[int] = [1, 2, 3, 4]
+    cfg: PmdConfig = PmdConfig()
+    cfg.enabled = True
+    cfg.min_size = 0
+
+    # ---- small messages through the plain codec: messages per second
+    c: WsConn = ws_client([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    s: WsConn = ws_server()
+    small: list[int] = text_bytes(100)
+    n: int = 20000
+    t0: float = time.time()
+    got: int = 0
+    for i in range(n):
+        c.send_binary(small)
+        s.feed(c.take_output())
+        got += len(s.take_events())
+    t1: float = time.time()
+    print("plain codec, 100 byte messages, client send + server receive: " + str(n / (t1 - t0)) + " messages/s (" + str(got) + " received)")
+
+    # ---- large message through the plain codec
+    big: list[int] = noise(1000000)
+    c.max_send_frame = 65536
+    t2: float = time.time()
+    for i in range(5):
+        c.send_binary(big)
+        s.feed(c.take_output())
+        s.take_events()
+    t3: float = time.time()
+    rate("plain codec, 1 MB messages in 64 KiB frames, client send + server receive", 5000000, t3 - t2)
+    c.max_send_frame = 0
+
+    # ---- permessage-deflate, by level and data kind
+    txt: list[int] = text_bytes(1000000)
+    for level in [1, 3, 6]:
+        cfg.level = level
+        for kind in ["text", "random"]:
+            data: list[int] = txt
+            if kind == "random":
+                data = big
+            p: PmdParams = pmd_server_negotiate(pmd_client_offer(cfg), cfg)
+            sv: WsConn = ws_server()
+            cl: WsConn = ws_client([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+            ps: Pmd = pmd_new(ROLE_SERVER, p, cfg)
+            pc: Pmd = pmd_new(ROLE_CLIENT, p, cfg)
+            pmd_attach(sv, ps)
+            pmd_attach(cl, pc)
+            tc0: float = time.time()
+            packed: list[int] = pc.compress(data)
+            tc1: float = time.time()
+            td0: float = time.time()
+            plain: list[int] = ps.decompress(packed, 4000000)
+            td1: float = time.time()
+            ratio: float = len(packed) * 1.0 / len(data)
+            print("pmd level " + str(level) + ", 1 MB " + kind + ": ratio " + str(ratio) + ", compress " + str(1.0 / (tc1 - tc0)) + " MB/s, decompress " + str(1.0 / (td1 - td0)) + " MB/s")
+            if plain != data:
+                print("MISMATCH")
+                return 1
+
+    # ---- small compressed messages with context takeover: messages per second
+    cfg.level = 1
+    p2: PmdParams = pmd_server_negotiate(pmd_client_offer(cfg), cfg)
+    sv2: WsConn = ws_server()
+    cl2: WsConn = ws_client([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    ps2: Pmd = pmd_new(ROLE_SERVER, p2, cfg)
+    pc2: Pmd = pmd_new(ROLE_CLIENT, p2, cfg)
+    pmd_attach(sv2, ps2)
+    pmd_attach(cl2, pc2)
+    msg: list[int] = text_bytes(200)
+    m: int = 5000
+    t4: float = time.time()
+    for i in range(m):
+        pc2.send_message(cl2, False, msg)
+        sv2.feed(cl2.take_output())
+        evs: list[WsEvent] = ps2.take_events(sv2)
+        if len(evs) != 1 or evs[0].data != msg:
+            print("MISMATCH small")
+            return 1
+    t5: float = time.time()
+    print("pmd level 1, 200 byte text messages with context takeover, send + receive: " + str(m / (t5 - t4)) + " messages/s")
+    return 0
+
+
+sys.exit(main())

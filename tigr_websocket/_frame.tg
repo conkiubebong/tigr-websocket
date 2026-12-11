@@ -1,4 +1,4 @@
-﻿"""RFC 6455 section 5 frame codec over list[int] bytes. Sans-IO, no payload size cap
+"""RFC 6455 section 5 frame codec over list[int] bytes. Sans-IO, no payload size cap
 other than what the caller passes (lengths up to 2^63-1 are representable)."""
 
 OP_CONTINUATION: int = 0
@@ -38,14 +38,21 @@ class FrameHeader:
         self.header_len = 0
 
 
+def zeros(n: int) -> list[int]:
+    """A list of `n` zero bytes. A comprehension instead of `[0] * n`, which `--strict` rejects as an
+    untracked temporary (and as fast)."""
+    out: list[int] = [0 for i in range(n)]
+    return out
+
+
 def is_control(opcode: int) -> bool:
+    """True for the control opcodes (close, ping, pong: 8 and above)."""
     return opcode >= 8
 
 
-def _fail(h: FrameHeader, why: str) -> FrameHeader:
+def _set_error(h: FrameHeader, why: str) -> None:
     h.status = HDR_ERROR
     h.error = why
-    return h
 
 
 def decode_header(buf: list[int], pos: int, end: int) -> FrameHeader:
@@ -66,7 +73,8 @@ def decode_header(buf: list[int], pos: int, end: int) -> FrameHeader:
     h.masked = (b1 & 128) != 0
     n: int = b1 & 127
     if (h.opcode >= 3 and h.opcode <= 7) or h.opcode >= 11:
-        return _fail(h, "reserved opcode")
+        _set_error(h, "reserved opcode")
+        return h
     at: int = pos + 2
     if n == 126:
         if end - at < 2:
@@ -77,7 +85,8 @@ def decode_header(buf: list[int], pos: int, end: int) -> FrameHeader:
         if end - at < 8:
             return h
         if (buf[at] & 128) != 0:
-            return _fail(h, "payload length has the top bit set")
+            _set_error(h, "payload length has the top bit set")
+            return h
         n = 0
         j: int = 0
         while j < 8:
@@ -86,9 +95,11 @@ def decode_header(buf: list[int], pos: int, end: int) -> FrameHeader:
         at += 8
     if h.opcode >= 8:
         if not h.fin:
-            return _fail(h, "fragmented control frame")
+            _set_error(h, "fragmented control frame")
+            return h
         if n > 125:
-            return _fail(h, "control frame payload longer than 125 bytes")
+            _set_error(h, "control frame payload longer than 125 bytes")
+            return h
     if h.masked:
         if end - at < 4:
             return h
@@ -127,9 +138,34 @@ def _mask_into(out: list[int], at: int, data: list[int], start: int, end: int, k
         out[o] = data[i] ^ k2
 
 
+def unmask_in_place(buf: list[int], key: list[int]) -> None:
+    """XOR every byte of `buf` with the 4-byte key, in place (the same call masks and unmasks)."""
+    n: int = len(buf)
+    k0: int = key[0]
+    k1: int = key[1]
+    k2: int = key[2]
+    k3: int = key[3]
+    i: int = 0
+    stop: int = n - 3
+    while i < stop:
+        buf[i] = buf[i] ^ k0
+        buf[i + 1] = buf[i + 1] ^ k1
+        buf[i + 2] = buf[i + 2] ^ k2
+        buf[i + 3] = buf[i + 3] ^ k3
+        i += 4
+    if i < n:
+        buf[i] = buf[i] ^ k0
+        i += 1
+    if i < n:
+        buf[i] = buf[i] ^ k1
+        i += 1
+    if i < n:
+        buf[i] = buf[i] ^ k2
+
+
 def mask_bytes(data: list[int], start: int, end: int, key: list[int]) -> list[int]:
     """Return data[start:end] XORed with the 4-byte key (the same call masks and unmasks)."""
-    out: list[int] = [0] * (end - start)
+    out: list[int] = zeros(end - start)
     _mask_into(out, 0, data, start, end, key)
     return out
 
@@ -168,9 +204,10 @@ def encode_frame(fin: bool, rsv: int, opcode: int, payload: list[int], mask: lis
     n: int = len(payload)
     hdr: list[int] = encode_header(fin, rsv, opcode, n, mask)
     if len(mask) != 4:
-        return hdr + payload
+        hdr.extend(payload)
+        return hdr
     h: int = len(hdr)
-    out: list[int] = [0] * (h + n)
+    out: list[int] = zeros(h + n)
     i: int = 0
     while i < h:
         out[i] = hdr[i]

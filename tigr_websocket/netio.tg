@@ -45,6 +45,7 @@ from ._conn import (
 from ._ext import PmdConfig, PmdParams, pmd_server_negotiate, pmd_client_offer, pmd_client_accept
 from ._handshake import ServerHandshake, ClientHandshake, server_accept, client_check_upgrade, accept_key, generate_key
 from ._utf8 import utf8_encode
+from ._frame import zeros
 from .permessage_deflate import Pmd, pmd_new, pmd_attach
 
 ST_HANDSHAKE: int = 0
@@ -126,6 +127,30 @@ class WsConfig:
         self.extra_names.append(name)
         self.extra_values.append(value)
 
+    def copy(self) -> WsConfig:
+        """An independent copy: each socket keeps its own, so one config can serve many connections."""
+        c: WsConfig = WsConfig()
+        c.protocols = self.protocols[0:len(self.protocols)]
+        c.origins = self.origins[0:len(self.origins)]
+        c.path = self.path
+        c.extra_names = self.extra_names[0:len(self.extra_names)]
+        c.extra_values = self.extra_values[0:len(self.extra_values)]
+        c.pmd.enabled = self.pmd.enabled
+        c.pmd.server_no_context_takeover = self.pmd.server_no_context_takeover
+        c.pmd.client_no_context_takeover = self.pmd.client_no_context_takeover
+        c.pmd.level = self.pmd.level
+        c.pmd.min_size = self.pmd.min_size
+        c.max_frame = self.max_frame
+        c.max_message = self.max_message
+        c.max_send_frame = self.max_send_frame
+        c.handshake_timeout_ms = self.handshake_timeout_ms
+        c.write_timeout_ms = self.write_timeout_ms
+        c.close_timeout_ms = self.close_timeout_ms
+        c.ping_interval_ms = self.ping_interval_ms
+        c.pong_timeout_ms = self.pong_timeout_ms
+        c.entropy = self.entropy[0:len(self.entropy)]
+        return c
+
 
 class WsSocket:
     """One WebSocket connection over a tigr-net `Conn`.
@@ -133,8 +158,8 @@ class WsSocket:
     State `state`: ST_HANDSHAKE, ST_OPEN, ST_CLOSING (we sent a close frame), ST_CLOSED (closing handshake
     done or the peer's TCP end reached after it), ST_FAILED (`err` < 0 and `err_text` say why).
     After the handshake: `protocol` (chosen subprotocol, "" if none), `compressed` (permessage-deflate in
-    use), `request` and `request_path` (server side: the upgrade request), `response_headers` (client
-    side). `ws` is the sans-IO connection (limits, counters) and `pmd` its compression codec.
+    use), `request_method`, `request_target`, `request_path` and `request_headers` (server side: the upgrade
+    request), `response_headers` (client side). `ws` is the sans-IO connection (limits, counters) and `pmd` its compression codec.
     `peer_close_code` and `peer_close_reason` hold the peer's close frame once it arrived (0 before).
     `bytes_read` / `bytes_written` count socket traffic.
     """
@@ -149,8 +174,10 @@ class WsSocket:
     err_text: str
     protocol: str
     compressed: bool
-    request: Request
+    request_method: str
+    request_target: str
     request_path: str
+    request_headers: Headers
     response_headers: Headers
     sess: PullSession
     ccon: ClientConn
@@ -158,7 +185,7 @@ class WsSocket:
     outq: list[int]
     outpos: int
     inq: list[WsEvent]
-    inpos: int
+    ready: list[WsEvent]
     rbuf: list[u8]
     wbuf: list[u8]
     eof: bool
@@ -187,7 +214,9 @@ class WsSocket:
         self.err_text = ""
         self.protocol = ""
         self.compressed = False
-        self.request = Request()
+        self.request_method = ""
+        self.request_target = ""
+        self.request_headers = Headers()
         self.request_path = ""
         self.response_headers = Headers()
         self.sess = PullSession(Limits())
@@ -196,7 +225,7 @@ class WsSocket:
         self.outq = []
         self.outpos = 0
         self.inq = []
-        self.inpos = 0
+        self.ready = []
         self.rbuf = _zeros(_CHUNK)
         self.wbuf = _zeros(_CHUNK)
         self.eof = False
@@ -205,19 +234,19 @@ class WsSocket:
         self.last_rx = now
         self.last_ping = now
         self.ping_open = False
-        self.hs_deadline = deadline_after(cfg.handshake_timeout_ms)
+        self.hs_deadline = deadline_after(self.cfg.handshake_timeout_ms)
         self.bytes_read = 0
         self.bytes_written = 0
         self.pmd = Pmd(role, 1, 32, False, False)
         if role == ROLE_CLIENT:
-            self.ws = ws_client(cfg.entropy)
-            if len(cfg.entropy) == 0:
-                self.ws.add_entropy(_clock_entropy(conn))
+            self.ws = ws_client(self.cfg.entropy)
+            if len(self.cfg.entropy) == 0:
+                self.ws.add_entropy(_clock_entropy(self.conn))
         else:
             self.ws = ws_server()
-        self.ws.max_frame = cfg.max_frame
-        self.ws.max_message = cfg.max_message
-        self.ws.max_send_frame = cfg.max_send_frame
+        self.ws.max_frame = self.cfg.max_frame
+        self.ws.max_message = self.cfg.max_message
+        self.ws.max_send_frame = self.cfg.max_send_frame
 
     # ---- readiness ---------------------------------------------------------
 
@@ -268,18 +297,21 @@ class WsSocket:
         return self._drain_expired()
 
     def has_event(self) -> bool:
-        return self.inpos < len(self.inq)
+        """True when 
+ext_event would return an event."""
+        return len(self.ready) > 0 or len(self.inq) > 0
 
     def next_event(self) -> WsEvent:
         """The next received event, or one with kind EV_NONE (0) when none is queued."""
-        if self.inpos < len(self.inq):
-            ev: WsEvent = self.inq[self.inpos]
-            self.inpos += 1
-            if self.inpos >= len(self.inq):
-                self.inq = []
-                self.inpos = 0
+        if len(self.ready) == 0:
+            while len(self.inq) > 0:
+                moved: WsEvent = self.inq.pop()
+                self.ready.append(moved)
+        if len(self.ready) > 0:
+            ev: WsEvent = self.ready.pop()
             return ev
-        return WsEvent(EV_NONE)
+        none: WsEvent = WsEvent(EV_NONE)
+        return none
 
     # ---- failure -----------------------------------------------------------
 
@@ -503,7 +535,7 @@ class WsSocket:
             return -NET_E_EOF
         self.bytes_read += n
         self.last_rx = now_ms()
-        data: list[int] = [0] * n
+        data: list[int] = zeros(n)
         i: int = 0
         while i < n:
             data[i] = int(self.rbuf[i])
@@ -543,21 +575,22 @@ class WsSocket:
         self.ws.feed(data)
         evs: list[WsEvent] = self.ws.take_events()
         if self.compressed:
-            evs = self.pmd.decode_events(self.ws, evs)
-        i: int = 0
-        while i < len(evs):
-            ev: WsEvent = evs[i]
-            i += 1
+            self.pmd.decode_events(self.ws, evs)
+        rev: list[WsEvent] = []
+        while len(evs) > 0:
+            rev.append(evs.pop())
+        while len(rev) > 0:
+            ev: WsEvent = rev.pop()
             if ev.kind == EV_PONG:
                 self.ping_open = False
             if ev.kind == EV_CLOSE:
                 self.peer_close_code = ev.code
                 self.peer_close_reason = ev.reason
-            self.inq.append(ev)
             if ev.kind == EV_ERROR:
                 self.state = ST_FAILED
                 self.err = WS_E_PROTOCOL
                 self.err_text = ev.reason
+            self.inq.append(ev)
         self._drain_ws()
         if self.state != ST_FAILED and self.ws.is_closed():
             self.state = ST_CLOSED
@@ -713,7 +746,10 @@ class WsSocket:
             self._after_flush()
 
     def _server_decide(self, req: Request) -> None:
-        self.request = req
+        self.request_method = req.method
+        self.request_target = req.target
+        hcopy: Headers = req.headers.copy()
+        self.request_headers = hcopy
         self.request_path = req.path()
         hs: ServerHandshake = server_accept(req.method, req.version, req.headers.to_dict(), self.cfg.protocols)
         if not hs.ok:
@@ -758,7 +794,8 @@ class WsSocket:
         raw: list[int] = []
         i: int = 0
         while i < 4:
-            raw.extend(self.ws._next_mask())
+            part: list[int] = self.ws._next_mask()
+            raw.extend(part)
             i += 1
         self.key = generate_key(raw)
         req: Request = Request("GET", path)
@@ -795,15 +832,19 @@ class WsSocket:
                 self._fail(WS_E_HANDSHAKE, "bad handshake response: " + e.error)
                 return
             if k == EV_HEAD:
-                self._client_decide(e.response)
+                status: int = e.response.status
+                hd: Headers = e.response.headers.copy()
+                self._client_decide(status, hd)
                 return
             return
 
-    def _client_decide(self, resp: Response) -> None:
-        self.response_headers = resp.headers
-        hs: ClientHandshake = client_check_upgrade(resp.status, resp.headers.to_dict(), self.key, self.cfg.protocols)
+    def _client_decide(self, status: int, headers: Headers) -> None:
+        hcopy: Headers = headers.copy()
+        self.response_headers = hcopy
+        table: dict[str, str] = headers.to_dict()
+        hs: ClientHandshake = client_check_upgrade(status, table, self.key, self.cfg.protocols)
         if not hs.ok:
-            self._fail(WS_E_HANDSHAKE, "handshake refused: status " + str(resp.status) + ": " + hs.error)
+            self._fail(WS_E_HANDSHAKE, "handshake refused: status " + str(status) + ": " + hs.error)
             return
         params: PmdParams = pmd_client_accept(hs.extensions, self.cfg.pmd)
         if params.error != "":
@@ -821,6 +862,15 @@ class WsSocket:
             self._ingest(rest)
 
 
+def _adopt(conn: Conn) -> Conn:
+    """A new `Conn` object for the same socket; the one passed in is marked closed so that two objects never close
+    the descriptor twice. WebSocket sockets take over the connections handed to them."""
+    c: Conn = Conn(conn.fd, conn.err)
+    conn.fd = -1
+    conn.closed = True
+    return c
+
+
 def _clock_entropy(conn: Conn) -> list[int]:
     """Weak seed material when the caller supplies no entropy: the clock and the local port."""
     t: int = now_ms()
@@ -836,16 +886,22 @@ def _clock_entropy(conn: Conn) -> list[int]:
 
 
 def ws_server_socket(conn: Conn, cfg: WsConfig) -> WsSocket:
-    """Wrap an accepted connection for serving. No I/O happens until `on_readable` (or `ws_accept`): the
+    """Wrap an accepted connection for serving; the socket now belongs to the result (the `conn` object passed
+    in is marked closed). No I/O happens until `on_readable` (or `ws_accept`): the
     opening handshake is done there, piece by piece, so a slow client never blocks the caller."""
-    return WsSocket(conn, ROLE_SERVER, cfg)
+    c: Conn = _adopt(conn)
+    cf: WsConfig = cfg.copy()
+    return WsSocket(c, ROLE_SERVER, cf)
 
 
 def ws_client_socket(conn: Conn, host: str, path: str, cfg: WsConfig) -> WsSocket:
-    """Wrap a connected socket for a client and queue the upgrade request (`host` is the Host header,
+    """Wrap a connected socket for a client (the `conn` object passed in is marked closed: the socket now belongs
+    to the result) and queue the upgrade request (`host` is the Host header,
     `path` the request target). Drive it with `on_writable` and `on_readable` until `state` is ST_OPEN
     or ST_FAILED, or use `ws_connect`."""
-    ws: WsSocket = WsSocket(conn, ROLE_CLIENT, cfg)
+    c: Conn = _adopt(conn)
+    cf: WsConfig = cfg.copy()
+    ws: WsSocket = WsSocket(c, ROLE_CLIENT, cf)
     if path == "":
         path = "/"
     ws._client_start(host, path)
@@ -982,11 +1038,13 @@ def ws_connect(url: str, cfg: WsConfig) -> WsSocket:
     (`state` ST_OPEN) or one with `state` ST_FAILED and `err` / `err_text` set."""
     u: UrlParts = parse_ws_url(url)
     if not u.ok:
-        bad: WsSocket = WsSocket(Conn(-1, -NET_E_BADADDR), ROLE_CLIENT, cfg)
+        cf1: WsConfig = cfg.copy()
+        bad: WsSocket = WsSocket(Conn(-1, -NET_E_BADADDR), ROLE_CLIENT, cf1)
         bad._fail(-NET_E_BADADDR, "bad WebSocket URL")
         return bad
     if u.secure:
-        sec: WsSocket = WsSocket(Conn(-1, -NET_E_UNSUPPORTED), ROLE_CLIENT, cfg)
+        cf2: WsConfig = cfg.copy()
+        sec: WsSocket = WsSocket(Conn(-1, -NET_E_UNSUPPORTED), ROLE_CLIENT, cf2)
         sec._fail(-NET_E_UNSUPPORTED, "wss:// needs TLS, which this module does not provide")
         return sec
     target: str = u.host
@@ -994,8 +1052,10 @@ def ws_connect(url: str, cfg: WsConfig) -> WsSocket:
         target = "[" + target + "]"
     c: Conn = dial(target + ":" + str(u.port), cfg.handshake_timeout_ms)
     if c.err < 0:
-        failed: WsSocket = WsSocket(c, ROLE_CLIENT, cfg)
-        failed._fail(c.err, "dial failed: " + err_name(c.err))
+        code: int = c.err
+        cf3: WsConfig = cfg.copy()
+        failed: WsSocket = WsSocket(c, ROLE_CLIENT, cf3)
+        failed._fail(code, "dial failed: " + err_name(code))
         return failed
     ws: WsSocket = ws_client_socket(c, u.authority, u.path, cfg)
     _finish_handshake(ws)

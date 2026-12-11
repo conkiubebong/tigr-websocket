@@ -7,7 +7,7 @@ Typical flow, after the opening handshake negotiated parameters with `pmd_server
     pmd_attach(conn, pmd)                        # lets the connection accept RSV1
     ...
     conn.feed(bytes_from_peer)
-    for ev in pmd.decode_events(conn, conn.take_events()):   # compressed messages become plain
+    for ev in pmd.take_events(conn):             # compressed messages are inflated
         ...
     pmd.send_text(conn, "hello")                 # compressed when it pays, else a plain frame
     wire = conn.take_output()
@@ -46,6 +46,7 @@ class Pmd:
     dec: Inflater
     enc_ready: bool
     dec_ready: bool
+    plain_box: list[list[int]]
     msgs_compressed: int
     msgs_plain: int
     msgs_decoded: int
@@ -62,6 +63,7 @@ class Pmd:
         self.dec = Inflater()
         self.enc_ready = False
         self.dec_ready = False
+        self.plain_box = []
         self.msgs_compressed = 0
         self.msgs_plain = 0
         self.msgs_decoded = 0
@@ -115,50 +117,69 @@ class Pmd:
         """True when the last `decompress` failure was the output limit (a decompression bomb)."""
         return self.dec.err == 2
 
-    def decode_events(self, conn: WsConn, events: list[WsEvent]) -> list[WsEvent]:
-        """Replace every compressed message event by the plain one. A message that does not inflate
-        fails the connection (`conn.fail`: close 1007, or 1009 above `conn.max_message`); the result then
-        ends with one EV_ERROR event and later events of `events` are dropped."""
-        out: list[WsEvent] = []
+    def try_decompress(self, payload: list[int], limit: int) -> int:
+        """`decompress` that reports failure as a number instead of raising: 0 when the plain bytes were
+        stored for `take_plain`, 1 for corrupt data, 2 when the output limit was hit."""
+        status: int = 0
+        try:
+            out: list[int] = self.decompress(payload, limit)
+            self.plain_box.append(out)
+        except ValueError:
+            status = 1
+        if status == 1 and self.last_error_is_limit():
+            status = 2
+        return status
+
+    def take_plain(self) -> list[int]:
+        """The bytes stored by the last successful `try_decompress`."""
+        plain: list[int] = self.plain_box.pop()
+        return plain
+
+    def decode_events(self, conn: WsConn, events: list[WsEvent]) -> None:
+        """Replace every compressed message in `events` (as returned by `conn.take_events()`) by the plain
+        message, in place: `data` is inflated, `text` filled for text, `compressed` cleared. A message that does not
+        inflate fails the connection (`conn.fail`: close 1007, or 1009 above `conn.max_message`): `events`
+        is then cut after the last good message and ends with one EV_ERROR event."""
         i: int = 0
         while i < len(events):
-            ev: WsEvent = events[i]
-            i += 1
-            if (ev.kind != EV_TEXT and ev.kind != EV_BINARY) or not ev.compressed:
-                out.append(ev)
+            if (events[i].kind != EV_TEXT and events[i].kind != EV_BINARY) or not events[i].compressed:
+                i += 1
                 continue
-            plain: list[int] = []
-            failed: bool = False
-            try:
-                plain = self.decompress(ev.data, conn.max_message)
-            except ValueError:
-                failed = True
-            if failed:
+            status: int = self.try_decompress(events[i].data, conn.max_message)
+            if status != 0:
                 code: int = CLOSE_INVALID_DATA
                 why: str = "corrupt permessage-deflate message"
-                if self.last_error_is_limit():
+                if status == 2:
                     code = CLOSE_TOO_BIG
                     why = "decompressed message exceeds the message limit"
-                conn.fail(code, why)
-                tail: list[WsEvent] = conn.take_events()
-                if len(tail) > 0:
-                    out.append(tail[len(tail) - 1])
-                return out
+                self._fail_events(conn, events, i, code, why)
+                return
+            plain: list[int] = self.take_plain()
             self.msgs_decoded += 1
-            fixed: WsEvent = WsEvent(ev.kind)
-            if ev.kind == EV_TEXT:
+            if events[i].kind == EV_TEXT:
                 v: Utf8State = Utf8State()
                 if not v.feed(plain, 0, len(plain)) or not v.complete():
-                    conn.fail(CLOSE_INVALID_DATA, "text message is not valid UTF-8")
-                    tail2: list[WsEvent] = conn.take_events()
-                    if len(tail2) > 0:
-                        out.append(tail2[len(tail2) - 1])
-                    return out
-                fixed.text = utf8_decode(plain)
-            fixed.data = plain
-            out.append(fixed)
-        return out
+                    self._fail_events(conn, events, i, CLOSE_INVALID_DATA, "text message is not valid UTF-8")
+                    return
+                events[i].text = utf8_decode(plain)
+            events[i].data = plain
+            events[i].compressed = False
+            i += 1
 
+    def _fail_events(self, conn: WsConn, events: list[WsEvent], at: int, code: int, why: str) -> None:
+        conn.fail(code, why)
+        conn.events = []
+        del events[at:len(events)]
+        err: WsEvent = WsEvent(EV_ERROR)
+        err.code = code
+        err.reason = why
+        events.append(err)
+
+    def take_events(self, conn: WsConn) -> list[WsEvent]:
+        """`conn.take_events()` with compressed messages already inflated (see `decode_events`)."""
+        evs: list[WsEvent] = conn.take_events()
+        self.decode_events(conn, evs)
+        return evs
     def send_message(self, conn: WsConn, binary: bool, data: list[int]) -> bool:
         """Send one message, compressed unless it is shorter than `min_size`. Text must be valid UTF-8.
         Returns False when `conn` refuses (closed, fragmented send open, bad UTF-8)."""

@@ -70,7 +70,8 @@ def sha1(data: list[int]) -> list[int]:
         h4 = (h4 + e) & 4294967295
         off += 64
     out: list[int] = []
-    for word in [h0, h1, h2, h3, h4]:
+    words: list[int] = [h0, h1, h2, h3, h4]
+    for word in words:
         out.append((word >> 24) & 255)
         out.append((word >> 16) & 255)
         out.append((word >> 8) & 255)
