@@ -1,0 +1,150 @@
+# tigr_websocket/task_io.tg — WsSocket adapter for tigr_task (IO-watch integration).
+#
+# requires tigr-task >= 0.1.0
+#
+# tigr-task is currently LOCAL (not yet released as of 2026-12-12). To build programs
+# that use this file, pass  --path e:\github\tigr-task  to daomai. Remove the override
+# and add tigr-task to this module's update.json dependencies when it is published.
+#
+# Server-side pattern (accept-loop task, then handler task):
+#
+#   # In your accept-loop task (K_ACCEPT), after the listener's fd is READABLE:
+#   conn: WsTaskConn = ws_task_serve(self.listener, cfg.copy(), rt)
+#   self.connections.append(conn)
+#   rt.spawn(K_HANDLER, len(self.connections) - 1)
+#   conn.rewatch(rt)   # the handler task will recv from conn.io_ch
+#
+#   # In the handler task (K_HANDLER) — state machine excerpt:
+#   conn = self.connections[rt.arg(tid)]
+#   if rt.recv(tid, conn.io_ch, True) == PENDING:
+#       return POLL_PENDING
+#   conn.on_ready(rt.val())   # drives on_readable / on_writable
+#   conn.rewatch(rt)          # update interest (may now need WRITABLE after queueing)
+#
+# Client-side pattern:
+#
+#   conn: WsTaskConn = ws_task_connect("ws://host:port/path", cfg, rt)
+#   if conn.ws.state == ST_FAILED:
+#       return rt.done(tid, 1)
+#   conn.rewatch(rt)
+#   # Drive handshake in a loop:
+#   if rt.recv(tid, conn.io_ch, True) == PENDING:
+#       return POLL_PENDING
+#   conn.on_ready(rt.val())
+#   conn.rewatch(rt)
+#   # Repeat until conn.ws.state != ST_HANDSHAKE
+
+from tigr_net import READABLE, WRITABLE, Conn, Listener, dial, NET_E_BADADDR, NET_E_UNSUPPORTED
+from tigr_task.runtime import Runtime
+from tigr_websocket.netio import WsSocket, WsConfig, ws_server_socket, ws_client_socket, parse_ws_url, ST_FAILED
+from tigr_websocket._conn import ROLE_CLIENT
+
+
+class WsTaskConn:
+    """WsSocket paired with a tigr-task I/O channel.
+
+    After construction (from ws_task_serve or ws_task_connect) call rewatch(rt) once to
+    register the socket with the runtime. When the io channel fires (rt.recv returns OK),
+    call on_ready(rt.val()) to drive one read/write step, then rewatch(rt) again so the
+    next iteration watches the updated interest. Call unwatch(rt) before discarding.
+    """
+
+    ws: WsSocket
+    io_ch: int
+
+    def __init__(self, ws: WsSocket) -> None:
+        self.ws = ws
+        self.io_ch = -1
+
+    def rewatch(self, rt: Runtime) -> int:
+        """Register or update the socket with the runtime.
+
+        Returns the new io channel id, or -1 when the socket is finished (interest == 0,
+        nothing left to send or receive). The previous channel is always released first.
+        """
+        if self.io_ch >= 0:
+            rt.io_unwatch(self.io_ch)
+            self.io_ch = -1
+        intr: int = self.ws.interest()
+        if intr == 0:
+            return -1
+        self.io_ch = rt.io_watch(self.ws.fd(), intr)
+        return self.io_ch
+
+    def unwatch(self, rt: Runtime) -> None:
+        """Unregister from the runtime. Call when done with this socket."""
+        if self.io_ch >= 0:
+            rt.io_unwatch(self.io_ch)
+            self.io_ch = -1
+
+    def on_ready(self, bits: int) -> None:
+        """Drive the socket after the io channel fires. `bits` is rt.val() after the recv.
+
+        Calls on_writable when the write side is ready (pending data can go out) and
+        on_readable when the read side is ready (data or EOF arrived). Write is handled
+        first so queued data is flushed before reading more, which is correct for the
+        closing handshake sequence.
+        """
+        if (bits & WRITABLE) != 0:
+            self.ws.on_writable()
+        if (bits & READABLE) != 0:
+            self.ws.on_readable()
+
+
+def ws_task_serve(listener: Listener, cfg: WsConfig, rt: Runtime) -> WsTaskConn:
+    """Accept one pending connection and return a server-side WsTaskConn.
+
+    Call only after the listener has reported READABLE. The WebSocket handshake has not
+    started; the socket is in ST_HANDSHAKE. Call conn.rewatch(rt) before the first recv.
+    On a bad accept the socket is in ST_FAILED.
+
+    The caller is responsible for spawning a task per connection and storing the
+    WsTaskConn in a list indexed by the task's arg, for example:
+
+        conn: WsTaskConn = ws_task_serve(self.ln, cfg.copy(), rt)
+        self.ws_conns.append(conn)
+        rt.spawn(K_HANDLER, len(self.ws_conns) - 1)
+        conn.rewatch(rt)
+    """
+    c: Conn = listener.try_accept()
+    ws: WsSocket = ws_server_socket(c, cfg)
+    return WsTaskConn(ws)
+
+
+def ws_task_connect(url: str, cfg: WsConfig, rt: Runtime) -> WsTaskConn:
+    """Dial `url` and return a client-side WsTaskConn in ST_HANDSHAKE state.
+
+    ws:// only; wss:// returns a socket in ST_FAILED (TLS not provided). On dial failure
+    the socket is also in ST_FAILED with err set. After a successful dial the HTTP upgrade
+    request is already queued; call conn.rewatch(rt) and drive the socket with recv /
+    on_ready until conn.ws.state != ST_HANDSHAKE.
+
+    Note: dial() uses cfg.handshake_timeout_ms as the connect deadline (default 10 s) and
+    blocks until the TCP handshake completes. This is fast on loopback and local networks;
+    for wide-area dials with many concurrent connections, prefer non-blocking TCP connect.
+    """
+    u = parse_ws_url(url)
+    if not u.ok:
+        bad: WsSocket = _ws_failed(cfg, -NET_E_BADADDR, "bad WebSocket URL: " + url)
+        return WsTaskConn(bad)
+    if u.secure:
+        sec: WsSocket = _ws_failed(cfg, -NET_E_UNSUPPORTED, "wss:// not supported (no TLS)")
+        return WsTaskConn(sec)
+    target: str = u.host
+    if (not target.startswith("[")) and target.find(":") >= 0:
+        target = "[" + target + "]"
+    c: Conn = dial(target + ":" + str(u.port), cfg.handshake_timeout_ms)
+    if c.err < 0:
+        fail: WsSocket = _ws_failed(cfg, c.err, "dial failed")
+        return WsTaskConn(fail)
+    ws: WsSocket = ws_client_socket(c, u.authority, u.path, cfg)
+    return WsTaskConn(ws)
+
+
+def _ws_failed(cfg: WsConfig, err: int, msg: str) -> WsSocket:
+    """Create a WsSocket that is already in ST_FAILED with the given error."""
+    cf: WsConfig = cfg.copy()
+    c: Conn = Conn(-1, err)
+    ws: WsSocket = WsSocket(c, ROLE_CLIENT, cf)
+    ws._fail(err, msg)
+    return ws

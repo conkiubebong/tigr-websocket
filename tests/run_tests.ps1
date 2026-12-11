@@ -1,6 +1,6 @@
 ﻿# Runs every test of tigr-websocket from a clean checkout (run from any directory).
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 [-Daomai PATH] [-NoLinux] [-Interop] [-NoRust]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 [-Daomai PATH] [-NoLinux] [-Interop] [-NoRust] [-TigrTask PATH]
 #
 # 1. Interpreter: test_conn (sans-IO codec), test_golden (tungstenite and gorilla vectors), test_pmd
 #    (permessage-deflate: negotiation, codec, errors, limits, gorilla and yawc vectors), websocket_probe (v0.1 API).
@@ -9,9 +9,11 @@
 # 3. Linux x64: the same programs cross-built (--target=linux) and run in WSL; skipped with -NoLinux or without WSL.
 # 4. -Interop adds tests/interop.ps1 (gorilla/websocket, tungstenite and yawc in both directions; needs go and
 #    cargo, see that file).
+# 5. -TigrTask PATH: also build and run test_task_io (tigr-task integration) with tigr-task from PATH.
+#    tigr-task is not yet released; pass the local repo root, e.g. -TigrTask e:\github\tigr-task.
 # tigr-net 0.1.1, tigr-http 0.2.0, tigr-deflate 0.2.0 and tigr-bytesutil 0.1.5 are installed with `daomai install`
 # into a temporary project first (network access to GitHub is needed once).
-param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [switch]$NoLinux, [switch]$Interop, [switch]$NoRust)
+param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [switch]$NoLinux, [switch]$Interop, [switch]$NoRust, [string]$TigrTask = '')
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ('tigr-ws-tests-' + [Guid]::NewGuid().ToString('N'))
@@ -62,6 +64,14 @@ if (-not $NoLinux -and (Get-Command wsl -ErrorAction SilentlyContinue)) {
     $out = wsl -- bash (To-Wsl "$tmp\run_linux.sh") 2>&1 | Out-String
     Write-Host $out
     if ($out -match 'FAILED:') { $failed++ }
+}
+
+if ($TigrTask -ne '') {
+    Step 'test_task_io (tigr-task integration)' {
+        $taskDeps = $deps + @('--path', $TigrTask)
+        & $Daomai build --release --path . @taskDeps tests/test_task_io.tg -o "$tmp\test_task_io.exe"
+        if ($LASTEXITCODE -eq 0) { & "$tmp\test_task_io.exe" }
+    }
 }
 
 if ($Interop) {

@@ -1,0 +1,249 @@
+# Loopback WS server + client over the tigr-task real-time driver.
+#
+# One server handler echoes N_MSGS text messages; one client sends them and verifies
+# the echoes, then performs a clean closing handshake.
+#
+# Native build only (sockets need a native build):
+#   daomai build tests/test_task_io.tg --release --path . \
+#       --path <tigr-net> --path <tigr-http> --path <tigr-deflate> --path <tigr-bytesutil> \
+#       --path e:\github\tigr-task \
+#       -o test_task_io.exe
+#
+# (tigr-task is LOCAL at e:\github\tigr-task until it is released)
+import sys
+from testkit import check, check_eq, finish
+from tigr_net import Listener, listen, READABLE
+from tigr_task import Runtime, PENDING, POLL_PENDING
+from tigr_task.driver import drive, new_runtime
+from tigr_websocket import EV_NONE, EV_TEXT, WsEvent
+from tigr_websocket.netio import WsConfig, ST_HANDSHAKE, ST_OPEN, ST_FAILED
+from tigr_websocket.netio import CLOSE_NORMAL
+from tigr_websocket.task_io import WsTaskConn, ws_task_serve, ws_task_connect
+
+N_MSGS: int = 3
+
+K_MAIN: int = 1
+K_ACCEPT: int = 2
+K_HANDLER: int = 3
+K_CLIENT: int = 4
+
+
+class App:
+    ln: Listener
+    port: int
+    srv_conns: list[WsTaskConn]
+    cli_conns: list[WsTaskConn]
+    echoed: int
+    client_echoes: int
+    client_sent: int
+    client_ok: bool
+    srv_wg: int
+    cli_wg: int
+    accept_io: int
+
+    def __init__(self) -> None:
+        self.ln = Listener(-1, 0)
+        self.port = 0
+        self.srv_conns = []
+        self.cli_conns = []
+        self.echoed = 0
+        self.client_echoes = 0
+        self.client_sent = 0
+        self.client_ok = False
+        self.srv_wg = -1
+        self.cli_wg = -1
+        self.accept_io = -1
+
+    def poll(self, rt: Runtime, tid: int) -> int:
+        k: int = rt.kind(tid)
+        if k == K_MAIN:
+            return self.main_task(rt, tid)
+        if k == K_ACCEPT:
+            return self.accept_loop(rt, tid)
+        if k == K_HANDLER:
+            return self.handler(rt, tid)
+        if k == K_CLIENT:
+            return self.client_task(rt, tid)
+        return rt.done(tid, 0)
+
+    # ---- main ---------------------------------------------------------------
+
+    def main_task(self, rt: Runtime, tid: int) -> int:
+        while True:
+            st: int = rt.state(tid)
+            if st == 0:
+                self.ln = listen("127.0.0.1:0", 32)
+                check_eq(self.ln.err, 0, "main: listen")
+                self.port = self.ln.addr().port
+                self.srv_wg = rt.wg_new()
+                self.cli_wg = rt.wg_new()
+                rt.wg_add(self.srv_wg, 1)
+                rt.wg_add(self.cli_wg, 1)
+                rt.set_priority(rt.spawn(K_ACCEPT, 0), 1)
+                rt.spawn(K_CLIENT, 0)
+                rt.set_state(tid, 1)
+            elif st == 1:
+                if rt.wg_wait(tid, self.cli_wg) == PENDING:
+                    return POLL_PENDING
+                rt.set_state(tid, 2)
+            elif st == 2:
+                if rt.wg_wait(tid, self.srv_wg) == PENDING:
+                    return POLL_PENDING
+                self.ln.close()
+                rt.wg_free(self.srv_wg)
+                rt.wg_free(self.cli_wg)
+                return rt.done(tid, 0)
+
+    # ---- accept loop --------------------------------------------------------
+
+    def accept_loop(self, rt: Runtime, tid: int) -> int:
+        while True:
+            st: int = rt.state(tid)
+            if st == 0:
+                self.accept_io = rt.io_watch(self.ln.fd, READABLE)
+                rt.set_state(tid, 1)
+            else:
+                if rt.recv(tid, self.accept_io, True) == PENDING:
+                    return POLL_PENDING
+                cfg: WsConfig = WsConfig()
+                conn: WsTaskConn = ws_task_serve(self.ln, cfg, rt)
+                self.srv_conns.append(conn)
+                rt.spawn(K_HANDLER, len(self.srv_conns) - 1)
+                conn.rewatch(rt)
+                rt.io_unwatch(self.accept_io)
+                self.accept_io = -1
+                return rt.done(tid, 0)
+
+    # ---- server handler -----------------------------------------------------
+    #
+    # State machine:
+    #   0: register io_watch on the socket
+    #   1: park until the io channel fires, then call on_ready
+    #   2: drain the event queue; echo text messages; rewatch and go back to 1
+    #      if is_finished() go to 99
+    #  99: cleanup and done
+
+    def handler(self, rt: Runtime, tid: int) -> int:
+        slot: int = rt.arg(tid)
+        while True:
+            st: int = rt.state(tid)
+            if st == 0:
+                self.srv_conns[slot].rewatch(rt)
+                rt.set_state(tid, 1)
+            elif st == 1:
+                if self.srv_conns[slot].io_ch < 0:
+                    rt.set_state(tid, 99)
+                elif rt.recv(tid, self.srv_conns[slot].io_ch, True) == PENDING:
+                    return POLL_PENDING
+                else:
+                    self.srv_conns[slot].on_ready(rt.val())
+                    rt.set_state(tid, 2)
+            elif st == 2:
+                ev: WsEvent = self.srv_conns[slot].ws.next_event()
+                while ev.kind != EV_NONE:
+                    if ev.kind == EV_TEXT:
+                        self.srv_conns[slot].ws.queue_text(ev.text)
+                        self.echoed += 1
+                    ev = self.srv_conns[slot].ws.next_event()
+                if self.srv_conns[slot].ws.is_finished() or self.srv_conns[slot].ws.state == ST_FAILED:
+                    rt.set_state(tid, 99)
+                else:
+                    rw: int = self.srv_conns[slot].rewatch(rt)
+                    if rw < 0:
+                        rt.set_state(tid, 99)
+                    else:
+                        rt.set_state(tid, 1)
+            else:
+                self.srv_conns[slot].unwatch(rt)
+                self.srv_conns[slot].ws.abort()
+                rt.wg_done(self.srv_wg)
+                return rt.done(tid, 0)
+
+    # ---- client task --------------------------------------------------------
+    #
+    # State machine:
+    #   0: ws_task_connect, store in cli_conns, rewatch
+    #   1: park until io fires; on_ready; loop until handshake done then go to 2
+    #   2: drain incoming echoes; send next message or queue close; rewatch; go to 1
+    #      when all done go to 99
+    #  99: cleanup and done
+
+    def client_task(self, rt: Runtime, tid: int) -> int:
+        while True:
+            st: int = rt.state(tid)
+            if st == 0:
+                url: str = "ws://127.0.0.1:" + str(self.port) + "/"
+                conn2: WsTaskConn = ws_task_connect(url, WsConfig(), rt)
+                self.cli_conns.append(conn2)
+                if conn2.ws.state == ST_FAILED:
+                    rt.set_state(tid, 99)
+                else:
+                    conn2.rewatch(rt)
+                    rt.set_state(tid, 1)
+            elif st == 1:
+                if self.cli_conns[0].io_ch < 0:
+                    rt.set_state(tid, 99)
+                elif rt.recv(tid, self.cli_conns[0].io_ch, True) == PENDING:
+                    return POLL_PENDING
+                else:
+                    self.cli_conns[0].on_ready(rt.val())
+                    if self.cli_conns[0].ws.state == ST_HANDSHAKE:
+                        self.cli_conns[0].rewatch(rt)
+                    elif self.cli_conns[0].ws.state == ST_FAILED:
+                        rt.set_state(tid, 99)
+                    else:
+                        rt.set_state(tid, 2)
+            elif st == 2:
+                ev2: WsEvent = self.cli_conns[0].ws.next_event()
+                while ev2.kind != EV_NONE:
+                    if ev2.kind == EV_TEXT:
+                        self.client_echoes += 1
+                    ev2 = self.cli_conns[0].ws.next_event()
+                if self.cli_conns[0].ws.is_finished() or self.cli_conns[0].ws.state == ST_FAILED:
+                    self.client_ok = self.client_echoes >= N_MSGS
+                    rt.set_state(tid, 99)
+                elif self.cli_conns[0].ws.state == ST_OPEN and self.client_sent < N_MSGS:
+                    self.cli_conns[0].ws.queue_text("msg " + str(self.client_sent))
+                    self.client_sent += 1
+                    rw2: int = self.cli_conns[0].rewatch(rt)
+                    if rw2 < 0:
+                        rt.set_state(tid, 99)
+                    else:
+                        rt.set_state(tid, 1)
+                elif self.cli_conns[0].ws.state == ST_OPEN and self.client_echoes >= N_MSGS:
+                    self.cli_conns[0].ws.queue_close(CLOSE_NORMAL, "done")
+                    rw3: int = self.cli_conns[0].rewatch(rt)
+                    if rw3 < 0:
+                        self.client_ok = True
+                        rt.set_state(tid, 99)
+                    else:
+                        rt.set_state(tid, 1)
+                else:
+                    rw4: int = self.cli_conns[0].rewatch(rt)
+                    if rw4 < 0:
+                        self.client_ok = self.client_echoes >= N_MSGS
+                        rt.set_state(tid, 99)
+                    else:
+                        rt.set_state(tid, 1)
+            else:
+                self.cli_conns[0].unwatch(rt)
+                self.cli_conns[0].ws.abort()
+                rt.wg_done(self.cli_wg)
+                return rt.done(tid, 0)
+
+
+def main() -> int:
+    rt: Runtime = new_runtime(1)
+    app: App = App()
+    main_tid: int = rt.spawn_joinable(K_MAIN, 0)
+    r: int = drive(app, rt, main_tid, 256)
+    check_eq(r, 0, "drive returned 0")
+    check_eq(app.echoed, N_MSGS, "server echoed all messages")
+    check_eq(app.client_echoes, N_MSGS, "client received all echoes")
+    check(app.client_ok, "client completed successfully")
+    check_eq(rt.alive(), 0, "no task left alive")
+    finish("test_task_io")
+    return 0
+
+
+sys.exit(main())
