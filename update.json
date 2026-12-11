@@ -1,15 +1,26 @@
 {
   "name": "tigr-websocket",
   "description": "Bounded WebSocket frame codec implemented in pure Tigr.",
-  "imports": ["tigr_websocket"],
-  "verified_targets": ["windows-x64", "linux-x64"],
-  "latest": "v0.1.5",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.5": {
       "url": "https://github.com/conkiubebong/tigr-websocket/releases/download/v0.1.5/tigr-websocket-v0.1.5.zip",
       "sha256": "b31c88778a0b625ef73f5f5f0dd13e9fa5a577590443841879ea1aae5912968e",
       "date": "2026-12-11",
       "dependencies": {}
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr-websocket/releases/download/v0.2.0/tigr-websocket-v0.2.0.zip",
+      "sha256": "fb60825cd4f760d3671694a6aef9e20a9cebfb98457ca175f73f5358f643cc80",
+      "date": "2026-12-12",
+      "dependencies": {}
     }
-  }
+  },
+  "imports": [
+    "tigr_websocket"
+  ],
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
