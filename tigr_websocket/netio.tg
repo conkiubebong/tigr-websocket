@@ -135,6 +135,8 @@ class WsSocket:
     After the handshake: `protocol` (chosen subprotocol, "" if none), `compressed` (permessage-deflate in
     use), `request` and `request_path` (server side: the upgrade request), `response_headers` (client
     side). `ws` is the sans-IO connection (limits, counters) and `pmd` its compression codec.
+    `peer_close_code` and `peer_close_reason` hold the peer's close frame once it arrived (0 before).
+    `bytes_read` / `bytes_written` count socket traffic.
     """
 
     conn: Conn
@@ -167,8 +169,16 @@ class WsSocket:
     hs_deadline: int
     bytes_read: int
     bytes_written: int
+    peer_close_code: int
+    peer_close_reason: str
+    fin_sent: bool
+    drain_deadline: int
 
     def __init__(self, conn: Conn, role: int, cfg: WsConfig) -> None:
+        self.fin_sent = False
+        self.drain_deadline = -1
+        self.peer_close_code = 0
+        self.peer_close_reason = ""
         self.conn = conn
         self.role = role
         self.cfg = cfg
@@ -218,15 +228,24 @@ class WsSocket:
     def interest(self) -> int:
         """`READABLE`, plus `WRITABLE` while output is waiting (a failed socket only wants to write its
         last close frame); 0 when the socket is finished."""
-        if self.state == ST_FAILED:
-            if self.pending() > 0 and not self.conn.closed:
-                return WRITABLE
+        if self.conn.closed:
             return 0
-        if self.state == ST_CLOSED and self.pending() == 0:
-            return 0
+        if self.state == ST_FAILED or self.state == ST_CLOSED:
+            # Draining: after our last bytes and a FIN, keep reading (and discarding) until the peer
+            # closes or `close_timeout_ms` passed, so that closing never resets the peer's connection.
+            w: int = 0
+            if self.pending() > 0:
+                w = WRITABLE
+            r: int = 0
+            if not self.eof and not self._drain_expired():
+                r = READABLE
+            return r | w
         if self.pending() > 0:
             return READABLE | WRITABLE
         return READABLE
+
+    def _drain_expired(self) -> bool:
+        return self.fin_sent and self.drain_deadline >= 0 and now_ms() >= self.drain_deadline
 
     def pending(self) -> int:
         """Bytes queued and not yet written to the socket."""
@@ -237,8 +256,16 @@ class WsSocket:
         return self.state == ST_OPEN
 
     def is_finished(self) -> bool:
-        """True after the closing handshake or a failure, once nothing is left to write."""
-        return (self.state == ST_CLOSED or self.state == ST_FAILED) and self.pending() == 0
+        """True when the socket can be dropped (`abort`): the closing handshake is done or the socket failed,
+        everything queued was written, and the peer closed its side as well or `close_timeout_ms` passed
+        since we sent our FIN."""
+        if self.state != ST_CLOSED and self.state != ST_FAILED:
+            return False
+        if self.conn.closed or self.eof:
+            return True
+        if self.pending() > 0:
+            return False
+        return self._drain_expired()
 
     def has_event(self) -> bool:
         return self.inpos < len(self.inq)
@@ -262,6 +289,7 @@ class WsSocket:
         self.state = ST_FAILED
         self.err = err
         self.err_text = why
+        self._after_flush()
 
     def _push_error(self, code: int, why: str) -> None:
         ev: WsEvent = WsEvent(EV_ERROR)
@@ -337,12 +365,10 @@ class WsSocket:
             self.fail_after_flush = False
             if self.state != ST_FAILED:
                 self._fail(WS_E_HANDSHAKE, self.err_text)
-        if self.state == ST_CLOSED and self.ws.is_closed() and self.role == ROLE_SERVER and self.pending() == 0:
-            # The server ends the TCP connection first once the closing handshake is complete.
-            self._shutdown_after_close()
-
-    def _shutdown_after_close(self) -> None:
-        self.conn.shutdown_write()
+        if (self.state == ST_CLOSED or self.state == ST_FAILED) and self.pending() == 0 and not self.fin_sent and not self.conn.closed:
+            self.fin_sent = True
+            self.drain_deadline = deadline_after(self.cfg.close_timeout_ms)
+            self.conn.shutdown_write()
 
     def try_flush(self) -> int:
         """Write as much queued output as the socket takes right now, without waiting: bytes still pending, or a
@@ -464,7 +490,7 @@ class WsSocket:
         and close echo queued as output). Returns the bytes read, 0 when nothing was there, or a negative
         value when the socket is finished by an error or end of stream (`err` and `err_text` are set,
         and an EV_ERROR or EV_CLOSE event may be queued)."""
-        if self.state == ST_FAILED or self.conn.closed:
+        if self.conn.closed:
             return -NET_E_CLOSED
         n: int = self.conn.try_read(self.rbuf, 0, _CHUNK)
         if n == -NET_E_WOULDBLOCK or n == -NET_E_INTR:
@@ -486,14 +512,15 @@ class WsSocket:
         return n
 
     def _on_read_error(self, n: int) -> None:
-        if self.state == ST_CLOSED:
+        if self.state == ST_CLOSED or self.state == ST_FAILED:
+            self.eof = True
             return
         self._fail(n, "read failed: " + err_name(n))
         self._push_error(CLOSE_ABNORMAL, self.err_text)
 
     def _on_eof(self) -> None:
         self.eof = True
-        if self.state == ST_CLOSED:
+        if self.state == ST_CLOSED or self.state == ST_FAILED:
             return
         if self.state == ST_HANDSHAKE:
             self._fail(WS_E_HANDSHAKE, "connection closed during the opening handshake")
@@ -523,6 +550,9 @@ class WsSocket:
             i += 1
             if ev.kind == EV_PONG:
                 self.ping_open = False
+            if ev.kind == EV_CLOSE:
+                self.peer_close_code = ev.code
+                self.peer_close_reason = ev.reason
             self.inq.append(ev)
             if ev.kind == EV_ERROR:
                 self.state = ST_FAILED
@@ -531,9 +561,9 @@ class WsSocket:
         self._drain_ws()
         if self.state != ST_FAILED and self.ws.is_closed():
             self.state = ST_CLOSED
-            self._after_flush()
         elif self.state == ST_OPEN and self.ws.recv_close:
             self.state = ST_CLOSING
+        self._after_flush()
 
     # ---- keep-alive --------------------------------------------------------
 
@@ -960,7 +990,7 @@ def ws_connect(url: str, cfg: WsConfig) -> WsSocket:
         sec._fail(-NET_E_UNSUPPORTED, "wss:// needs TLS, which this module does not provide")
         return sec
     target: str = u.host
-    if target.startswith("[") is False and target.find(":") >= 0:
+    if (not target.startswith("[")) and target.find(":") >= 0:
         target = "[" + target + "]"
     c: Conn = dial(target + ":" + str(u.port), cfg.handshake_timeout_ms)
     if c.err < 0:

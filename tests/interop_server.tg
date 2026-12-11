@@ -1,0 +1,116 @@
+# Tigr echo server for the interop tests (oracle clients: gorilla/websocket, tungstenite, yawc).
+#   interop_server --port 9101 [--compress] [--level 1] [--no-takeover] [--max-message N] [--fragment N]
+# Serves any number of connections on one thread with tigr_net.Poller. Path /echo (any path is accepted).
+# Messages: plain text or binary is echoed with the same type. Text commands:
+#   !ping:X          send a ping with payload X; the pong comes back as text "pong-received:X"
+#   !gen:bin:N:C     send N incompressible bytes (gen_bin) as a binary message in frames of C bytes (0 = one)
+#   !gen:txt:K:C     send gen_text(K) as a text message in frames of C bytes
+#   !close:CODE:WHY  start the closing handshake
+#   !info            answer "compressed:true" or "compressed:false"
+#   !stats           answer "decoded:N compressed:M plain:K": messages inflated, compressed and sent plain so far
+from interop_common import arg_value, arg_flag, parse_int, gen_bin, gen_text
+from tigr_net import Conn, Listener, Poller, listen, now_ms, READABLE, WRITABLE, EV_READ, EV_WRITE, NET_E_WOULDBLOCK
+from tigr_websocket import WsEvent, EV_NONE, EV_TEXT, EV_BINARY, EV_CLOSE, EV_PING, EV_PONG, EV_ERROR, utf8_encode, utf8_decode
+from tigr_websocket.netio import WsSocket, WsConfig, ws_server_socket, ST_OPEN, ST_CLOSED, ST_FAILED
+
+
+def split_colon(s: str) -> list[str]:
+    return s.split(":")
+
+
+def handle(s: WsSocket, ev: WsEvent, cfg: WsConfig) -> None:
+    if ev.kind == EV_PONG:
+        s.queue_text("pong-received:" + utf8_decode(ev.data))
+        return
+    if ev.kind == EV_BINARY:
+        s.queue_binary(ev.data)
+        return
+    if ev.kind != EV_TEXT:
+        return
+    t: str = ev.text
+    if not t.startswith("!"):
+        s.queue_text(t)
+        return
+    parts: list[str] = t.split(":")
+    cmd: str = parts[0]
+    if cmd == "!ping" and len(parts) >= 2:
+        s.queue_ping(utf8_encode(t[6:]))
+    elif cmd == "!info":
+        if s.compressed:
+            s.queue_text("compressed:true")
+        else:
+            s.queue_text("compressed:false")
+    elif cmd == "!stats":
+        s.queue_text("decoded:" + str(s.pmd.msgs_decoded) + " compressed:" + str(s.pmd.msgs_compressed) + " plain:" + str(s.pmd.msgs_plain))
+    elif cmd == "!close" and len(parts) >= 3:
+        s.queue_close(parse_int(parts[1], 1000), t[len(parts[0]) + len(parts[1]) + 2:])
+    elif cmd == "!gen" and len(parts) == 4:
+        s.ws.max_send_frame = parse_int(parts[3], 0)
+        if parts[1] == "bin":
+            s.queue_binary(gen_bin(parse_int(parts[2], 0)))
+        else:
+            s.queue_text(gen_text(parse_int(parts[2], 0)))
+        s.ws.max_send_frame = cfg.max_send_frame
+    else:
+        s.queue_text("unknown command")
+
+
+cfg: WsConfig = WsConfig()
+cfg.pmd.enabled = arg_flag("--compress")
+cfg.pmd.level = parse_int(arg_value("--level", "1"), 1)
+if arg_flag("--no-takeover"):
+    cfg.pmd.server_no_context_takeover = True
+    cfg.pmd.client_no_context_takeover = True
+cfg.max_message = parse_int(arg_value("--max-message", "16777216"), 16777216)
+cfg.max_frame = cfg.max_message
+cfg.max_send_frame = parse_int(arg_value("--fragment", "0"), 0)
+cfg.pmd.min_size = parse_int(arg_value("--min-size", "32"), 32)
+port: int = parse_int(arg_value("--port", "9101"), 9101)
+
+ln: Listener = listen("127.0.0.1:" + str(port), 64)
+if ln.err < 0:
+    print("ERROR listen " + str(ln.err))
+    raise ValueError("listen failed")
+print("LISTEN " + str(port))
+socks: list[WsSocket] = []
+while True:
+    p: Poller = Poller()
+    p.add(ln.fd, 0, READABLE)
+    i: int = 0
+    while i < len(socks):
+        want: int = socks[i].interest()
+        if want != 0 and not socks[i].conn.closed:
+            p.add(socks[i].conn.fd, i + 1, want)
+        i += 1
+    n: int = p.wait(100)
+    k: int = 0
+    while k < n:
+        tok: int = p.token(k)
+        ev: int = p.events(k)
+        k += 1
+        if tok == 0:
+            while True:
+                c: Conn = ln.try_accept()
+                if c.err < 0:
+                    break
+                socks.append(ws_server_socket(c, cfg))
+            continue
+        s: WsSocket = socks[tok - 1]
+        if (ev & EV_WRITE) != 0:
+            s.on_writable()
+        if (ev & EV_READ) != 0:
+            s.on_readable()
+    keep: list[WsSocket] = []
+    j: int = 0
+    while j < len(socks):
+        sk: WsSocket = socks[j]
+        j += 1
+        sk.tick()
+        while sk.has_event():
+            handle(sk, sk.next_event(), cfg)
+        sk.try_flush()
+        if sk.is_finished() or sk.conn.closed:
+            sk.abort()
+        else:
+            keep.append(sk)
+    socks = keep

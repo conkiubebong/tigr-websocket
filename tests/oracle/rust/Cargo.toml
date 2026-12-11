@@ -1,0 +1,18 @@
+[package]
+name = "ws-oracle-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Oracles for tigr-websocket: tungstenite (no permessage-deflate in 0.30) and yawc (permessage-deflate,
+# MPL-2.0; used only as a test peer and never copied). Built on demand by tests/interop.ps1.
+[dependencies]
+tungstenite = "=0.30.0"
+yawc = { version = "=0.5.0", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+futures = "0.3"
+url = "2"

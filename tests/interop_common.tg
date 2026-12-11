@@ -1,0 +1,81 @@
+# Helpers shared by the interop programs: argument parsing and the deterministic generators that the
+# Go and Rust oracles reproduce (tests/oracle/*).
+import sys
+
+
+def parse_int(s: str, dflt: int) -> int:
+    if len(s) == 0:
+        return dflt
+    v: int = 0
+    for ch in s:
+        o: int = ord(ch)
+        if o < 48 or o > 57:
+            return dflt
+        v = v * 10 + (o - 48)
+    return v
+
+
+def arg_value(name: str, dflt: str) -> str:
+    """Value after `name` in argv, or `dflt`. Works whether or not argv holds the program path."""
+    a: list[str] = sys.argv
+    i: int = 0
+    while i + 1 < len(a):
+        if a[i] == name:
+            return a[i + 1]
+        i += 1
+    return dflt
+
+
+def arg_flag(name: str) -> bool:
+    a: list[str] = sys.argv
+    i: int = 0
+    while i < len(a):
+        if a[i] == name:
+            return True
+        i += 1
+    return False
+
+
+def gen_bin(n: int) -> list[int]:
+    """Incompressible bytes: the low bits of a 31-bit LCG (same as the Go and Rust oracles)."""
+    out: list[int] = [0] * n
+    x: int = 12345
+    i: int = 0
+    while i < n:
+        x = (x * 1103515245 + 12345) & 2147483647
+        out[i] = (x >> 16) & 255
+        i += 1
+    return out
+
+
+def gen_pattern(n: int, seed: int) -> list[int]:
+    """Compressible bytes."""
+    out: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        out[i] = (i * 31 + seed + (i >> 8)) & 255
+        i += 1
+    return out
+
+
+GEN_UNIT: str = "héllo wörld 世界 \n"
+
+
+def gen_text(k: int) -> str:
+    parts: list[str] = []
+    i: int = 0
+    while i < k:
+        parts.append(GEN_UNIT)
+        i += 1
+    return "".join(parts)
+
+
+def same(a: list[int], b: list[int]) -> bool:
+    if len(a) != len(b):
+        return False
+    i: int = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True

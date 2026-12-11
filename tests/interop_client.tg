@@ -1,0 +1,157 @@
+# Tigr WebSocket client scenarios against an oracle echo server (gorilla/websocket, tungstenite, yawc).
+#   interop_client --url ws://127.0.0.1:9201/echo [--compress] [--level 1] [--no-takeover]
+#                  [--expect true|false] [--group all|limit] [--limit N] [--label NAME]
+# Prints "PASS name" / "FAIL name: why" and "DONE passed=N failed=M"; exit status 1 when anything failed.
+import sys
+from interop_common import arg_value, arg_flag, parse_int, gen_bin, gen_pattern, gen_text, same
+from tigr_net import now_ms
+from tigr_websocket import WsEvent, EV_NONE, EV_TEXT, EV_BINARY, EV_CLOSE, EV_PING, EV_PONG, EV_ERROR, utf8_encode, utf8_decode
+from tigr_websocket.netio import WsSocket, WsConfig, ws_connect, ST_OPEN, ST_FAILED
+
+passed: list[int] = [0, 0]
+
+
+def report(name: str, ok: bool, why: str) -> None:
+    if ok:
+        passed[0] += 1
+        print("PASS " + name)
+    else:
+        passed[1] += 1
+        print("FAIL " + name + ": " + why)
+
+
+def next_msg(ws: WsSocket) -> WsEvent:
+    return ws.recv_message(30000)
+
+
+def echo(ws: WsSocket, label: str, binary: bool, payload: list[int]) -> None:
+    if not ws.send_message(binary, payload):
+        report(label, False, "send refused: " + ws.err_text)
+        return
+    ev: WsEvent = next_msg(ws)
+    want: int = EV_TEXT
+    if binary:
+        want = EV_BINARY
+    report(label, ev.kind == want and same(ev.data, payload), "kind " + str(ev.kind) + ", " + str(len(ev.data)) + " of " + str(len(payload)) + " bytes " + ws.err_text)
+
+
+def run_echo(ws: WsSocket, label: str) -> None:
+    echo(ws, label + "/echo text", False, utf8_encode("hello"))
+    echo(ws, label + "/echo empty text", False, [])
+    echo(ws, label + "/echo empty binary", True, [])
+    echo(ws, label + "/echo 1 MiB compressible binary", True, gen_pattern(1048576, 7))
+    echo(ws, label + "/echo 1 MiB random binary", True, gen_bin(1048576))
+    echo(ws, label + "/echo 1 MiB text", False, utf8_encode(gen_text(1048576 // 20 + 1)))
+    ok: bool = True
+    why: str = ""
+    i: int = 0
+    while i < 200 and ok:
+        msg: list[int] = utf8_encode("message number " + str(i) + " " + "x" * (i % 50))
+        ws.send_message(False, msg)
+        ev: WsEvent = next_msg(ws)
+        if ev.kind != EV_TEXT or not same(ev.data, msg):
+            ok = False
+            why = "message " + str(i)
+        i += 1
+    report(label + "/200 small messages in sequence", ok, why)
+    echo(ws, label + "/echo 70000 bytes (64-bit length path)", True, gen_pattern(70000, 3))
+    # fragmented sending: the same message in frames of 4096 bytes
+    ws.ws.max_send_frame = 4096
+    echo(ws, label + "/fragmented send, 300000 random bytes in 4 KiB frames", True, gen_bin(300000))
+    echo(ws, label + "/fragmented send, 5000 text units in 4 KiB frames", False, utf8_encode(gen_text(5000)))
+    ws.ws.max_send_frame = 0
+    # fragments built by hand with a ping in between
+    ws.send_fragment(False, utf8_encode("frag"), False)
+    ws.send_ping(utf8_encode("mid"))
+    ws.send_fragment(False, utf8_encode("ment"), True)
+    got_pong: bool = False
+    got_text: str = ""
+    t: int = now_ms()
+    while got_text == "" and now_ms() - t < 10000:
+        ev2: WsEvent = ws.recv(10000)
+        if ev2.kind == EV_PONG and utf8_decode(ev2.data) == "mid":
+            got_pong = True
+        if ev2.kind == EV_TEXT:
+            got_text = ev2.text
+    report(label + "/hand-made fragments joined and echoed", got_text == "fragment", got_text)
+    report(label + "/ping sent between fragments is answered", got_pong, "no pong")
+
+
+def run_ping(ws: WsSocket, label: str) -> None:
+    ws.send_ping(utf8_encode("tigr-ping"))
+    t: int = now_ms()
+    ok: bool = False
+    while not ok and now_ms() - t < 10000:
+        ev: WsEvent = ws.recv(10000)
+        if ev.kind == EV_PONG:
+            ok = utf8_decode(ev.data) == "tigr-ping"
+            break
+        if ev.kind == EV_NONE:
+            break
+    report(label + "/ping answered with the same payload", ok, "no matching pong")
+
+
+def run_close(ws: WsSocket, label: str) -> None:
+    r: int = ws.close(4001, "bye")
+    report(label + "/client initiated close completes", r == 0, "result " + str(r) + " " + ws.err_text)
+    report(label + "/close frame echoed with our code", ws.peer_close_code == 4001, "code " + str(ws.peer_close_code))
+
+
+def run_limit(url: str, cfg: WsConfig, label: str, limit: int) -> None:
+    ws: WsSocket = ws_connect(url, cfg)
+    if ws.state != ST_OPEN:
+        report(label + "/limit connect", False, ws.err_text)
+        return
+    # Frames of 1000 bytes: the server rejects at the last frame and has read everything we sent, so it closes
+    # without an RST that would destroy its close frame.
+    ws.ws.max_send_frame = 1000
+    ws.queue_message(True, gen_bin(limit + 500))
+    ok: bool = False
+    t: int = now_ms()
+    while now_ms() - t < 10000:
+        ev: WsEvent = ws.recv(10000)
+        if ev.kind == EV_CLOSE:
+            ok = ev.code == 1009
+            break
+        if ev.kind == EV_ERROR:
+            # The server may close the TCP connection with our data unread: the RST then discards its
+            # close frame on some stacks (Windows). --allow-reset accepts that outcome.
+            ok = arg_flag("--allow-reset")
+            break
+        if ev.kind == EV_NONE:
+            break
+    report(label + "/oversize message answered with close 1009", ok, "no 1009 close: " + ws.err_text)
+    ws.abort()
+
+
+cfg: WsConfig = WsConfig()
+cfg.pmd.enabled = arg_flag("--compress")
+cfg.pmd.level = parse_int(arg_value("--level", "1"), 1)
+if arg_flag("--no-takeover"):
+    cfg.pmd.server_no_context_takeover = True
+    cfg.pmd.client_no_context_takeover = True
+url: str = arg_value("--url", "ws://127.0.0.1:9201/echo")
+label: str = arg_value("--label", "tigr-client")
+if cfg.pmd.enabled:
+    label = label + "+pmd"
+expect: str = arg_value("--expect", "")
+group: str = arg_value("--group", "all")
+limit: int = parse_int(arg_value("--limit", "0"), 0)
+
+if group == "limit":
+    run_limit(url, cfg, label, limit)
+else:
+    ws: WsSocket = ws_connect(url, cfg)
+    if ws.state != ST_OPEN:
+        report(label + "/connect", False, ws.err_text)
+    else:
+        if expect != "":
+            want: bool = expect == "true"
+            report(label + "/compression negotiated as expected (" + expect + ")", ws.compressed == want, "compressed=" + str(ws.compressed))
+        run_echo(ws, label)
+        run_ping(ws, label)
+        run_close(ws, label)
+        ws.abort()
+print("DONE passed=" + str(passed[0]) + " failed=" + str(passed[1]))
+if passed[1] > 0:
+    sys.exit(1)
